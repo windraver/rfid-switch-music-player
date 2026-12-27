@@ -38,24 +38,20 @@
 
 ---
 
-## Button & Touch Controls (Symmetrical Single-Joy-Con Remote)
+## Button & Touch Controls (Kid-Friendly Single-Joy-Con Remote)
 
-Either a **Left Joy-Con** or **Right Joy-Con** (held vertically in one hand), Dual Joy-Con, Handheld, or Pro Controller works identically:
+Either a **Left Joy-Con** or **Right Joy-Con** (held vertically in one hand), Dual Joy-Con, Handheld, or Pro Controller works identically — with clicky face buttons for Volume/Tracks and top triggers for Play/Pause, while all parent/setup options live safely inside the **`+` / `−` Menu**:
 
 | Action | Left Joy-Con | Right Joy-Con |
 |---|---|---|
-| **Play / Pause** *(Confirm in menus)* | **D-Pad Right** or **Stick Click** | **A** or **Stick Click** |
-| **Next / Previous Track** *(Left/Right in menus)* | **Left Stick Right / Left** | **Right Stick Right / Left** |
-| **Volume Up / Down** *(Up/Down in menus)* | **Left Stick Up / Down** | **Right Stick Up / Down** |
-| **Rewind −15s** *(Hold: scrub back)* | **L** | **R** |
-| **Fast Forward +15s** *(Hold: scrub forward)* | **ZL** | **ZR** |
-| **Playlists Browser** *(Dim Screen in Cast modal)* | **D-Pad Up** | **X** |
-| **Pair NFC Card** *(Rescan in Cast modal)* | **D-Pad Left** | **Y** |
-| **Cast to Google Home** *(Back/Close in menus)* | **D-Pad Down** | **B** |
-| **Cycle Repeat / Toggle Shuffle** | **SL / SR** | **SL / SR** |
-| **Web Server QR** *(Rename in Playlists)* | **Tap −** | **Tap +** |
-| **Save & Exit App** | **Hold − (1.5s)** | **Hold + (1.5s)** |
-| **Touchscreen** | Tap Play/Pause, Prev/Next, −15s/+15s, Volume dials, Progress Bar (scrub), Clock (Dim Screen), Playlists, Pair Card, Cast, or Server QR | — |
+| **Play / Pause** *(Confirm in menus)* | **L**, **ZL**, or **Stick Click** | **R**, **ZR**, or **Stick Click** |
+| **Volume Up / Down** | **D-Pad Up / Down** | **X / B** |
+| **Next / Previous Track** | **D-Pad Right / Left** | **A / Y** |
+| **Rewind / Fast Forward ±15s** *(Hold: scrub)* | **SL** (RW) / **SR** (FF) | **SL** (RW) / **SR** (FF) |
+| **Analog Stick** | Ignored on main screen *(kid-proof!)*; scrolls inside menus | Ignored on main screen *(kid-proof!)*; scrolls inside menus |
+| **Open Unified Menu** *(Playlists, Cast, Pair NFC, Web QR, Dim Screen, Repeat/Shuffle, Exit)* | **−** *(Minus)* | **+** *(Plus)* |
+| **Menu Navigation** | Stick to scroll · **D-Pad Right / L / ZL** select · **D-Pad Down / −** back | Stick to scroll · **A / R / ZR** select · **B / +** back |
+| **Touchscreen** | Tap Play/Pause, Prev/Next, −15s/+15s, Volume dials, Progress Bar (scrub), Clock (Dim Screen), Playlists, Cast, or Menu | — |
 
 ---
 

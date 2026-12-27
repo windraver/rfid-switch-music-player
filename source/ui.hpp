@@ -16,6 +16,7 @@
 
 enum class UiModal {
     None = 0,
+    MainMenu,
     Playlists,
     PairNfc,
     ServerQr,
@@ -30,6 +31,8 @@ enum class TouchAction {
     Rewind15,
     FastForward15,
     SeekFraction,
+    OpenMainMenu,
+    SelectMainMenuIndex,
     OpenPlaylists,
     OpenPairNfc,
     OpenServerQr,
@@ -62,7 +65,8 @@ struct UiState {
     std::string active_playlist_id;
     int active_track_index = -1;
 
-    // Browser modal selection
+    // Browser & Main Menu modal selection
+    int main_menu_cursor = 0;
     int browser_playlist_cursor = 0;
     int browser_track_cursor = 0;
     bool browser_focus_tracks = false;
@@ -127,6 +131,7 @@ private:
     void drawBottomBar(const UiState& state);
     void drawYotoPixelArt(int x, int y, int size, const std::string& iconName, SDL_Color tint,
                           const std::array<float, 16>& eqBars, bool isPlaying);
+    void drawMainMenuModal(const UiState& state);
     void drawPlaylistsModal(const UiState& state);
     void drawPairModal(const UiState& state);
     void drawServerQrModal(const UiState& state);

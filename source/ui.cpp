@@ -569,39 +569,39 @@ void UiRenderer::drawMainStage(const UiState& state) {
     }
     std::string cardSub = linkedCards > 0
         ? (std::to_string(linkedCards) + (linkedCards == 1 ? " NFC Card Linked" : " NFC Cards Linked"))
-        : "Tap [Y] to Link Card";
+        : "Press [+/-] Menu to Link Card";
     drawText(m_fontSmall, cardSub, cardX + cardW / 2, cardY + 464, {72, 78, 92, 255}, 240, true);
 
     // Right Stage: Track Info, Progress Bar, Transport Controls, Up Next
     const int rx = 536;
     const int rw = kScreenW - rx - 48;
 
-    // Playlist Pill + Quick Action Buttons (Playlists, Pair Card, Cast)
-    drawRoundedPanel(m_renderer, rx, cardY, 246, 42, 21, theme);
+    // Playlist Pill + Quick Touch Action Buttons (Playlists, Cast, Menu)
+    drawRoundedPanel(m_renderer, rx, cardY, 260, 42, 21, theme);
     std::string plTitle = activePl ? activePl->name : "No Playlist";
-    drawText(m_fontBody, plTitle, rx + 18, cardY + 8, {255, 255, 255, 255}, 212);
+    drawText(m_fontBody, plTitle, rx + 18, cardY + 8, {255, 255, 255, 255}, 224);
 
-    SDL_Rect btnPl{rx + rw - 442, cardY, 142, 42};
+    SDL_Rect btnPl{rx + rw - 428, cardY, 134, 42};
     drawRoundedPanel(m_renderer, btnPl.x, btnPl.y, btnPl.w, btnPl.h, 14, {42, 48, 64, 255});
-    drawText(m_fontSmall, "[X] Playlists", btnPl.x + btnPl.w / 2, btnPl.y + 10, {235, 240, 250, 255}, 0, true);
+    drawText(m_fontSmall, "Playlists", btnPl.x + btnPl.w / 2, btnPl.y + 10, {235, 240, 250, 255}, 0, true);
     m_hitBoxes.push_back({btnPl, TouchAction::OpenPlaylists, 0});
 
-    SDL_Rect btnPair{rx + rw - 292, cardY, 142, 42};
-    drawRoundedPanel(m_renderer, btnPair.x, btnPair.y, btnPair.w, btnPair.h, 14, {30, 136, 229, 255});
-    drawText(m_fontSmall, "[Y] Pair Card", btnPair.x + btnPair.w / 2, btnPair.y + 10, {255, 255, 255, 255}, 0, true);
-    m_hitBoxes.push_back({btnPair, TouchAction::OpenPairNfc, 0});
-
     bool castOn = state.cast.connected || state.cast.connecting;
-    SDL_Rect btnCast{rx + rw - 142, cardY, 142, 42};
+    SDL_Rect btnCast{rx + rw - 286, cardY, 142, 42};
     drawRoundedPanel(m_renderer, btnCast.x, btnCast.y, btnCast.w, btnCast.h, 14,
                      castOn ? SDL_Color{0, 151, 167, 255} : SDL_Color{42, 48, 64, 255});
     if (castOn) {
         drawRoundedOutline(m_renderer, btnCast.x, btnCast.y, btnCast.w, btnCast.h, 14, {128, 222, 234, 255});
     }
-    std::string castBtnLbl = castOn ? ("[B] " + state.cast.device_name) : "[B] Cast";
+    std::string castBtnLbl = castOn ? state.cast.device_name : "Cast";
     drawText(m_fontSmall, castBtnLbl, btnCast.x + btnCast.w / 2, btnCast.y + 10,
              castOn ? SDL_Color{255, 255, 255, 255} : SDL_Color{160, 224, 255, 255}, btnCast.w - 14, true);
     m_hitBoxes.push_back({btnCast, TouchAction::OpenCastDevices, 0});
+
+    SDL_Rect btnMenu{rx + rw - 136, cardY, 136, 42};
+    drawRoundedPanel(m_renderer, btnMenu.x, btnMenu.y, btnMenu.w, btnMenu.h, 14, {30, 136, 229, 255});
+    drawText(m_fontSmall, "[+/-] Menu", btnMenu.x + btnMenu.w / 2, btnMenu.y + 10, {255, 255, 255, 255}, 0, true);
+    m_hitBoxes.push_back({btnMenu, TouchAction::OpenMainMenu, 0});
 
     // Track Title & Artist
     std::string trackTitle = "Ready for an NFC Card";
@@ -676,8 +676,8 @@ void UiRenderer::drawMainStage(const UiState& state) {
         m_hitBoxes.push_back({rc, act, 0});
     };
 
-    drawCtrlBtn(centerX - 260, ctrlY + 38, 108, 76, "|<<", "Stick <", {40, 46, 62, 255}, TouchAction::PrevTrack);
-    drawCtrlBtn(centerX - 138, ctrlY + 38, 108, 76, "<< 15", "L / R",
+    drawCtrlBtn(centerX - 260, ctrlY + 38, 108, 76, "|<<", "Y / Lt", {40, 46, 62, 255}, TouchAction::PrevTrack);
+    drawCtrlBtn(centerX - 138, ctrlY + 38, 108, 76, "<< 15", "SL",
                 state.scrubbing_rw ? theme : SDL_Color{40, 46, 62, 255}, TouchAction::Rewind15);
 
     // Giant Play / Pause circle
@@ -688,12 +688,12 @@ void UiRenderer::drawMainStage(const UiState& state) {
                      static_cast<Uint8>(std::min(255, theme.g + 18)),
                      static_cast<Uint8>(std::min(255, theme.b + 18)), 255);
     drawText(m_fontTitle, state.audio.playing ? "||" : ">", centerX, ctrlY + 12, {255, 255, 255, 255}, 0, true);
-    drawText(m_fontSmall, "A / >", centerX, ctrlY + 56, {255, 245, 235, 220}, 0, true);
+    drawText(m_fontSmall, "L / R", centerX, ctrlY + 56, {255, 245, 235, 220}, 0, true);
     m_hitBoxes.push_back({playRc, TouchAction::TogglePlayPause, 0});
 
-    drawCtrlBtn(centerX + 138, ctrlY + 38, 108, 76, "15 >>", "ZL / ZR",
+    drawCtrlBtn(centerX + 138, ctrlY + 38, 108, 76, "15 >>", "SR",
                 state.scrubbing_ff ? theme : SDL_Color{40, 46, 62, 255}, TouchAction::FastForward15);
-    drawCtrlBtn(centerX + 260, ctrlY + 38, 108, 76, ">>|", "Stick >", {40, 46, 62, 255}, TouchAction::NextTrack);
+    drawCtrlBtn(centerX + 260, ctrlY + 38, 108, 76, ">>|", "A / Rt", {40, 46, 62, 255}, TouchAction::NextTrack);
 
     // Up Next Track Preview Box
     const int upY = cardY + 356;
@@ -735,18 +735,72 @@ void UiRenderer::drawBottomBar(const UiState& state) {
     hlineRGBA(m_renderer, 0, kScreenW, kScreenH - 52, 48, 55, 72, 255);
 
     std::string legend;
-    if (state.modal == UiModal::Playlists) {
-        legend = "[Stick] Browse   [A/Rt/Click] Play   [Y/Lt] Pair NFC   [+/-] Rename   [B/Dn] Close";
+    if (state.modal == UiModal::MainMenu) {
+        legend = "[Stick] Scroll   [A/Rt/Trigger] Select   [B/Dn/+/-] Close Menu";
+    } else if (state.modal == UiModal::Playlists) {
+        legend = "[Stick] Browse   [A/Rt/Trigger] Play   [Y/Lt] Pair NFC   [+/-] Rename   [B/Dn] Close";
     } else if (state.modal == UiModal::PairNfc) {
-        legend = "Tap NTAG215 Card on Right Stick   [A/Rt] Assign Last Card   [B/Dn] Cancel";
+        legend = "Tap NTAG215 Card on Right Stick   [A/Rt/Trigger] Bind Last Card   [B/Dn/+/-] Cancel";
     } else if (state.modal == UiModal::ServerQr) {
         legend = "Scan QR Code or open URL in browser to upload MP3s & program cards   [B/Dn/+/-] Close";
     } else if (state.modal == UiModal::CastDevices) {
-        legend = "[Stick] Pick Speaker   [A/Rt] Connect   [Y/Lt] Rescan   [X/Up] Dim Screen   [B/Dn] Close";
+        legend = "[Stick] Pick Speaker   [A/Rt/Trigger] Connect   [Y/Lt] Rescan   [X/Up] Dim Screen   [B/Dn/+/-] Close";
     } else {
-        legend = "[Stick] Prev/Next & Vol   [A/Rt/Click] Play   [L/R] -15s   [ZL/ZR] +15s   [X/Up] Lists   [Y/Lt] Pair   [B/Dn] Cast   [+/-] QR (Hold Exit)";
+        legend = "[L/ZL/R/ZR] Play/Pause   [X/B or Up/Dn] Volume   [Y/A or Lt/Rt] Prev/Next   [SL/SR] -/+15s (Hold Scrub)   [+/-] Menu";
     }
     drawText(m_fontSmall, legend, kScreenW / 2, kScreenH - 37, {188, 198, 220, 255}, kScreenW - 40, true);
+}
+
+void UiRenderer::drawMainMenuModal(const UiState& state) {
+    boxRGBA(m_renderer, 0, 0, kScreenW, kScreenH, 8, 10, 16, 210);
+    const int mw = 640, mh = 564;
+    const int mx = (kScreenW - mw) / 2, my = (kScreenH - mh) / 2 - 14;
+
+    drawRoundedPanel(m_renderer, mx, my, mw, mh, 26, {28, 33, 46, 255});
+    drawRoundedOutline(m_renderer, mx, my, mw, mh, 26, {255, 112, 67, 255});
+
+    drawText(m_fontHeading, "YotoSwitch Menu", mx + 28, my + 20, {255, 252, 246, 255});
+
+    SDL_Rect closeBtn{mx + mw - 122, my + 16, 96, 38};
+    drawRoundedPanel(m_renderer, closeBtn.x, closeBtn.y, closeBtn.w, closeBtn.h, 12, {56, 64, 84, 255});
+    drawText(m_fontSmall, "Close", closeBtn.x + closeBtn.w / 2, closeBtn.y + 8, {240, 244, 252, 255}, 0, true);
+    m_hitBoxes.push_back({closeBtn, TouchAction::CloseModal, 0});
+
+    const char* repName = (state.repeat_mode == RepeatMode::Off) ? "Off"
+                        : (state.repeat_mode == RepeatMode::Playlist) ? "Playlist" : "Single Track";
+    std::string castSub = state.cast.connected
+        ? ("Casting to " + state.cast.device_name)
+        : (state.cast.connecting ? "Connecting..." : "Switch Speakers");
+
+    struct MenuItem {
+        std::string title;
+        std::string badge;
+        SDL_Color accent;
+    };
+    std::vector<MenuItem> items = {
+        {"Playlists & Tracks", std::to_string(state.playlists.size()) + " lists", {255, 112, 67, 255}},
+        {"Cast to Google Home", castSub, {41, 182, 246, 255}},
+        {"Pair NFC Card (NTAG215)", std::to_string(state.cards.size()) + " linked", {102, 187, 106, 255}},
+        {"Web Upload & QR Code", state.server_url, {255, 183, 77, 255}},
+        {"Dim Screen / Night Mode", "Tap to wake", {171, 71, 188, 255}},
+        {"Repeat Mode", repName, {92, 107, 192, 255}},
+        {"Shuffle Playback", state.shuffle ? "On" : "Off", {38, 166, 154, 255}},
+        {"Exit YotoSwitch", "Save & Quit", {229, 57, 53, 255}}
+    };
+
+    for (int i = 0; i < static_cast<int>(items.size()); ++i) {
+        bool sel = (i == state.main_menu_cursor);
+        SDL_Rect rc{mx + 24, my + 74 + i * 58, mw - 48, 50};
+        drawRoundedPanel(m_renderer, rc.x, rc.y, rc.w, rc.h, 14,
+                         sel ? SDL_Color{52, 62, 86, 255} : SDL_Color{34, 40, 54, 255});
+        if (sel) {
+            drawRoundedOutline(m_renderer, rc.x, rc.y, rc.w, rc.h, 14, items[i].accent);
+        }
+        drawRoundedPanel(m_renderer, rc.x + 10, rc.y + 10, 10, rc.h - 20, 5, items[i].accent);
+        drawText(m_fontBody, items[i].title, rc.x + 32, rc.y + 12, {252, 250, 246, 255}, 320);
+        drawText(m_fontSmall, items[i].badge, rc.x + rc.w - 220, rc.y + 14, {168, 180, 204, 255}, 205);
+        m_hitBoxes.push_back({rc, TouchAction::SelectMainMenuIndex, i});
+    }
 }
 
 void UiRenderer::drawPlaylistsModal(const UiState& state) {
@@ -1053,7 +1107,10 @@ void UiRenderer::render(const UiState& state) {
     drawMainStage(state);
     drawBottomBar(state);
 
-    if (state.modal == UiModal::Playlists) {
+    if (state.modal == UiModal::MainMenu) {
+        m_hitBoxes.clear();
+        drawMainMenuModal(state);
+    } else if (state.modal == UiModal::Playlists) {
         m_hitBoxes.clear();
         drawPlaylistsModal(state);
     } else if (state.modal == UiModal::PairNfc) {

@@ -49,6 +49,7 @@ private:
     void disconnectCastDevice();
     void loadCurrentTrackOnCast(double startSec, bool autoplay);
     void setScreenDimmed(bool dimmed);
+    void activateMainMenuItem(int index);
     std::string buildTrackStreamUrl(const std::string& playlistId, const std::string& filename) const;
     void showToast(const std::string& msg, uint32_t durationMs = 3000);
     void saveCurrentResumeState();
@@ -64,15 +65,13 @@ private:
     bool m_shouldExit = false;
     bool m_mediaPlaybackAwake = false;
 
-    // Button hold / scrub / exit tracking
+    // Button hold / scrub / menu navigation tracking
     uint32_t m_ffHoldStart = 0;
     uint32_t m_rwHoldStart = 0;
     uint32_t m_lastScrubTick = 0;
     bool m_ffScrubbed = false;
     bool m_rwScrubbed = false;
-    uint32_t m_menuHoldStart = 0;
-    bool m_menuHoldNotified = false;
-    bool m_menuHeldExit = false;
+    int m_prevStickDir = 0; // 0=None, 1=Up, 2=Down, 3=Left, 4=Right
     uint32_t m_lastNavRepeatTick = 0;
     uint32_t m_lastVolRepeatTick = 0;
     uint32_t m_lastVolSaveTick = 0;

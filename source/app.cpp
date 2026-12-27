@@ -209,7 +209,7 @@ bool App::init() {
         }
     }
 
-    showToast("YotoSwitch Ready — Tap an NTAG215 card or press [-] for Web Upload", 4000);
+    showToast("YotoSwitch Ready — Tap an NTAG215 card or press [+/-] for Menu", 4000);
     return true;
 }
 
@@ -543,6 +543,56 @@ void App::setScreenDimmed(bool dimmed) {
     m_state.screen_dimmed = dimmed;
 }
 
+void App::activateMainMenuItem(int index) {
+    switch (index) {
+        case 0: // Playlists & Tracks
+            m_state.playlists = m_library.getPlaylists();
+            m_state.browser_playlist_cursor = 0;
+            for (size_t i = 0; i < m_state.playlists.size(); ++i) {
+                if (m_state.playlists[i].id == m_state.active_playlist_id) {
+                    m_state.browser_playlist_cursor = static_cast<int>(i);
+                    break;
+                }
+            }
+            m_state.browser_focus_tracks = false;
+            m_state.modal = UiModal::Playlists;
+            break;
+        case 1: // Cast to Google Home
+            scanCastDevices();
+            m_state.cast_cursor = 0;
+            m_state.modal = UiModal::CastDevices;
+            break;
+        case 2: // Pair NFC Card
+            if (!m_state.active_playlist_id.empty()) {
+                startPairing(m_state.active_playlist_id);
+            } else if (!m_state.playlists.empty()) {
+                startPairing(m_state.playlists[0].id);
+            } else {
+                m_state.modal = UiModal::None;
+                showToast("Create a playlist first via the Web Manager!");
+            }
+            break;
+        case 3: // Web Upload & QR Code
+            m_state.modal = UiModal::ServerQr;
+            break;
+        case 4: // Dim Screen / Night Mode
+            m_state.modal = UiModal::None;
+            setScreenDimmed(true);
+            break;
+        case 5: // Repeat Mode (stay in menu so user sees updated badge)
+            cycleRepeatMode();
+            break;
+        case 6: // Shuffle Playback (stay in menu)
+            toggleShuffle();
+            break;
+        case 7: // Exit YotoSwitch
+            m_shouldExit = true;
+            break;
+        default:
+            break;
+    }
+}
+
 void App::processPendingActions() {
     std::deque<std::function<void()>> local;
     {
@@ -616,7 +666,7 @@ void App::processNfcEvents() {
             }
         } else {
             m_audio.playChime(ChimeType::CardTap);
-            showToast("New NFC Card (" + ev.uid + ") — Press [Y] to link to current playlist!", 4500);
+            showToast("New NFC Card (" + ev.uid + ") — Open [+/-] Menu to link to playlist!", 4500);
         }
     }
 }
@@ -628,20 +678,50 @@ void App::processInput(PadState& pad) {
     u64 kUp   = padGetButtonsUp(&pad);
     uint32_t now = SDL_GetTicks();
 
-    // Symmetrical Left & Right single-Joy-Con remote control masks (vertical hold)
-    constexpr u64 kBtnConfirm    = HidNpadButton_A | HidNpadButton_Right | HidNpadButton_StickL | HidNpadButton_StickR;
-    constexpr u64 kBtnPlaylists  = HidNpadButton_X | HidNpadButton_Up;
-    constexpr u64 kBtnPair       = HidNpadButton_Y | HidNpadButton_Left;
-    constexpr u64 kBtnCastBack   = HidNpadButton_B | HidNpadButton_Down;
-    constexpr u64 kBtnRewind     = HidNpadButton_L | HidNpadButton_R;
-    constexpr u64 kBtnFastFwd    = HidNpadButton_ZL | HidNpadButton_ZR;
+    // Kid-friendly symmetrical Left & Right single-Joy-Con remote control masks (vertical hold)
+    constexpr u64 kBtnPlayPause  = HidNpadButton_L | HidNpadButton_ZL | HidNpadButton_R | HidNpadButton_ZR |
+                                   HidNpadButton_StickL | HidNpadButton_StickR;
+    constexpr u64 kBtnVolUp      = HidNpadButton_Up | HidNpadButton_X;
+    constexpr u64 kBtnVolDown    = HidNpadButton_Down | HidNpadButton_B;
+    constexpr u64 kBtnNext       = HidNpadButton_Right | HidNpadButton_A;
+    constexpr u64 kBtnPrev       = HidNpadButton_Left | HidNpadButton_Y;
+    constexpr u64 kBtnRewind     = HidNpadButton_AnySL;
+    constexpr u64 kBtnFastFwd    = HidNpadButton_AnySR;
     constexpr u64 kBtnMenu       = HidNpadButton_Plus | HidNpadButton_Minus;
-    constexpr u64 kBtnRepeat     = HidNpadButton_AnySL;
-    constexpr u64 kBtnShuffle    = HidNpadButton_AnySR;
-    constexpr u64 kStickLeft     = HidNpadButton_StickLLeft | HidNpadButton_StickRLeft;
-    constexpr u64 kStickRight    = HidNpadButton_StickLRight | HidNpadButton_StickRRight;
-    constexpr u64 kStickUp       = HidNpadButton_StickLUp | HidNpadButton_StickRUp;
-    constexpr u64 kStickDown     = HidNpadButton_StickLDown | HidNpadButton_StickRDown;
+
+    // Menu navigation masks (confirm = A / D-Pad Right / any trigger / Stick Click; back = B / D-Pad Down)
+    constexpr u64 kMenuConfirm   = HidNpadButton_A | HidNpadButton_Right | kBtnPlayPause;
+    constexpr u64 kMenuBack      = HidNpadButton_B | HidNpadButton_Down;
+    constexpr u64 kMenuSecondary = HidNpadButton_Y | HidNpadButton_Left;
+    constexpr u64 kMenuTertiary  = HidNpadButton_X | HidNpadButton_Up;
+
+    // Dominant-axis analog stick reader for crisp menu navigation (zero diagonal misfires!)
+    // Returns: 0=None, 1=Up, 2=Down, 3=Left, 4=Right
+    auto readDominantStickDir = [&]() -> int {
+        HidAnalogStickState s0 = padGetStickPos(&pad, 0);
+        HidAnalogStickState s1 = padGetStickPos(&pad, 1);
+        int m0 = std::max(std::abs(s0.x), std::abs(s0.y));
+        int m1 = std::max(std::abs(s1.x), std::abs(s1.y));
+        HidAnalogStickState s = (m0 >= m1) ? s0 : s1;
+        int ax = std::abs(s.x);
+        int ay = std::abs(s.y);
+        constexpr int kDeadzone = 22000; // ~67% tilt
+        if (ax < kDeadzone && ay < kDeadzone) return 0;
+        if (ay > ax * 3 / 2) return (s.y > 0) ? 1 : 2;
+        if (ax > ay * 3 / 2) return (s.x > 0) ? 4 : 3;
+        return 0; // Diagonal deadzone
+    };
+
+    int stickDir = readDominantStickDir();
+    bool stickJustPressed = (stickDir != 0 && stickDir != m_prevStickDir);
+    bool stickUpFire    = (stickDir == 1) && (stickJustPressed || (now - m_lastNavRepeatTick >= 180));
+    bool stickDownFire  = (stickDir == 2) && (stickJustPressed || (now - m_lastNavRepeatTick >= 180));
+    bool stickLeftFire  = (stickDir == 3) && stickJustPressed;
+    bool stickRightFire = (stickDir == 4) && stickJustPressed;
+    if (stickUpFire || stickDownFire) {
+        m_lastNavRepeatTick = now;
+    }
+    m_prevStickDir = stickDir;
 
     // Any button press wakes Screen Dim / Night Mode
     if (m_state.screen_dimmed) {
@@ -651,45 +731,36 @@ void App::processInput(PadState& pad) {
         return;
     }
 
-    // Hold + or - for 1.5s to exit cleanly (prevents accidental exits on single Joy-Con remote)
-    bool menuTap = false;
-    if (kDown & kBtnMenu) {
-        m_menuHoldStart = now;
-        m_menuHoldNotified = false;
-        m_menuHeldExit = false;
-    }
-    if (kHeld & kBtnMenu) {
-        uint32_t heldMs = now - m_menuHoldStart;
-        if (heldMs >= 1500) {
-            m_menuHeldExit = true;
-            m_shouldExit = true;
-            return;
-        } else if (heldMs >= 450 && !m_menuHoldNotified) {
-            m_menuHoldNotified = true;
-            showToast("Keep holding + / - to exit...", 1200);
-        }
-    }
-    if ((kUp & kBtnMenu) && !(kHeld & kBtnMenu)) {
-        if (!m_menuHeldExit && (now - m_menuHoldStart) < 1500) {
-            menuTap = true;
-        }
-        m_menuHoldNotified = false;
-    }
-
-    // Modal-specific controls (either Joy-Con works identically!)
-    if (m_state.modal == UiModal::Playlists) {
-        int plCount = static_cast<int>(m_state.playlists.size());
-        if (kDown & (kBtnCastBack | kBtnPlaylists)) {
+    // Unified +/- Main Menu
+    if (m_state.modal == UiModal::MainMenu) {
+        constexpr int kMenuCount = 8;
+        if (kDown & (kMenuBack | kBtnMenu)) {
             m_state.modal = UiModal::None;
             return;
         }
-        if (kDown & kStickRight) {
+        if (stickUpFire) {
+            m_state.main_menu_cursor = (m_state.main_menu_cursor - 1 + kMenuCount) % kMenuCount;
+        } else if (stickDownFire) {
+            m_state.main_menu_cursor = (m_state.main_menu_cursor + 1) % kMenuCount;
+        } else if (kDown & kMenuConfirm) {
+            activateMainMenuItem(m_state.main_menu_cursor);
+        }
+        return;
+    }
+
+    // Playlists & Tracks Browser Modal
+    if (m_state.modal == UiModal::Playlists) {
+        int plCount = static_cast<int>(m_state.playlists.size());
+        if (kDown & kMenuBack) {
+            m_state.modal = UiModal::None;
+            return;
+        }
+        if (stickRightFire) {
             m_state.browser_focus_tracks = true;
             m_state.browser_track_cursor = 0;
-        } else if (kDown & kStickLeft) {
+        } else if (stickLeftFire) {
             m_state.browser_focus_tracks = false;
-        } else if ((kDown & kStickUp) || ((kHeld & kStickUp) && (now - m_lastNavRepeatTick >= 180))) {
-            m_lastNavRepeatTick = now;
+        } else if (stickUpFire) {
             if (!m_state.browser_focus_tracks && plCount > 0) {
                 m_state.browser_playlist_cursor = (m_state.browser_playlist_cursor - 1 + plCount) % plCount;
                 m_state.browser_track_cursor = 0;
@@ -697,8 +768,7 @@ void App::processInput(PadState& pad) {
                 int tc = static_cast<int>(m_state.playlists[m_state.browser_playlist_cursor].tracks.size());
                 if (tc > 0) m_state.browser_track_cursor = (m_state.browser_track_cursor - 1 + tc) % tc;
             }
-        } else if ((kDown & kStickDown) || ((kHeld & kStickDown) && (now - m_lastNavRepeatTick >= 180))) {
-            m_lastNavRepeatTick = now;
+        } else if (stickDownFire) {
             if (!m_state.browser_focus_tracks && plCount > 0) {
                 m_state.browser_playlist_cursor = (m_state.browser_playlist_cursor + 1) % plCount;
                 m_state.browser_track_cursor = 0;
@@ -706,7 +776,7 @@ void App::processInput(PadState& pad) {
                 int tc = static_cast<int>(m_state.playlists[m_state.browser_playlist_cursor].tracks.size());
                 if (tc > 0) m_state.browser_track_cursor = (m_state.browser_track_cursor + 1) % tc;
             }
-        } else if ((kDown & kBtnConfirm) && plCount > 0) {
+        } else if ((kDown & kMenuConfirm) && plCount > 0) {
             const auto& pl = m_state.playlists[m_state.browser_playlist_cursor];
             if (m_state.browser_focus_tracks && !pl.tracks.empty()) {
                 playTrack(pl.id, m_state.browser_track_cursor, 0.0);
@@ -714,18 +784,19 @@ void App::processInput(PadState& pad) {
                 playPlaylist(pl.id, true);
             }
             m_state.modal = UiModal::None;
-        } else if ((kDown & kBtnPair) && plCount > 0) {
+        } else if ((kDown & kMenuSecondary) && plCount > 0) {
             startPairing(m_state.playlists[m_state.browser_playlist_cursor].id);
-        } else if (menuTap && plCount > 0) {
+        } else if ((kDown & kBtnMenu) && plCount > 0) {
             renamePlaylistWithKeyboard(m_state.playlists[m_state.browser_playlist_cursor].id);
         }
         return;
     }
 
+    // NFC Card Pairing Modal
     if (m_state.modal == UiModal::PairNfc) {
-        if (kDown & (kBtnCastBack | kBtnPair)) {
+        if (kDown & (kMenuBack | kBtnMenu)) {
             cancelPairing();
-        } else if (kDown & kBtnConfirm) {
+        } else if (kDown & kMenuConfirm) {
             NfcReaderStatus ns = m_nfc.getStatus();
             if (!ns.last_uid.empty() && !m_state.pairing_playlist_id.empty()) {
                 if (m_library.bindCard(ns.last_uid, m_state.pairing_playlist_id, m_state.pairing_label)) {
@@ -739,30 +810,30 @@ void App::processInput(PadState& pad) {
         return;
     }
 
+    // Web Server QR Modal
     if (m_state.modal == UiModal::ServerQr) {
-        if ((kDown & kBtnCastBack) || menuTap) {
+        if (kDown & (kMenuBack | kBtnMenu)) {
             m_state.modal = UiModal::None;
         }
         return;
     }
 
+    // Cast Speakers Modal
     if (m_state.modal == UiModal::CastDevices) {
         int totalRows = 1 + static_cast<int>(m_state.cast_devices.size());
-        if (kDown & kBtnCastBack) {
+        if (kDown & (kMenuBack | kBtnMenu)) {
             m_state.modal = UiModal::None;
-        } else if ((kDown & kStickUp) || ((kHeld & kStickUp) && (now - m_lastNavRepeatTick >= 180))) {
-            m_lastNavRepeatTick = now;
+        } else if (stickUpFire) {
             m_state.cast_cursor = (m_state.cast_cursor - 1 + totalRows) % totalRows;
-        } else if ((kDown & kStickDown) || ((kHeld & kStickDown) && (now - m_lastNavRepeatTick >= 180))) {
-            m_lastNavRepeatTick = now;
+        } else if (stickDownFire) {
             m_state.cast_cursor = (m_state.cast_cursor + 1) % totalRows;
-        } else if (kDown & kBtnPair) {
+        } else if (kDown & kMenuSecondary) {
             scanCastDevices();
             showToast("Scanning Wi-Fi for Google Home speakers...", 2200);
-        } else if (kDown & kBtnPlaylists) {
+        } else if (kDown & kMenuTertiary) {
             m_state.modal = UiModal::None;
             setScreenDimmed(true);
-        } else if (kDown & kBtnConfirm) {
+        } else if (kDown & kMenuConfirm) {
             if (m_state.cast_cursor == 0) {
                 disconnectCastDevice();
             } else if (m_state.cast_cursor - 1 < static_cast<int>(m_state.cast_devices.size())) {
@@ -773,8 +844,22 @@ void App::processInput(PadState& pad) {
         return;
     }
 
-    // Main Now Playing Controls (100% symmetrical on Left & Right Joy-Cons!)
-    if (kDown & kBtnConfirm) {
+    // =========================================================================
+    // Main Playback Screen (Kid-friendly, 100% symmetrical on Left & Right Joy-Con!)
+    // Analog stick tilt is intentionally ignored here so kids never skip by accident.
+    // =========================================================================
+
+    // + or - opens the unified parent/setup Menu
+    if (kDown & kBtnMenu) {
+        m_state.playlists = m_library.getPlaylists();
+        m_state.cards = m_library.getCards();
+        m_state.main_menu_cursor = 0;
+        m_state.modal = UiModal::MainMenu;
+        return;
+    }
+
+    // L / ZL / R / ZR / Stick Click = Play / Pause
+    if (kDown & kBtnPlayPause) {
         if (m_cast.isActive()) {
             if (!m_cast.getStatus().loaded && !m_state.active_playlist_id.empty()) {
                 playPlaylist(m_state.active_playlist_id, true);
@@ -790,23 +875,33 @@ void App::processInput(PadState& pad) {
         }
     }
 
-    if (kDown & kBtnCastBack) {
-        scanCastDevices();
-        m_state.cast_cursor = 0;
-        m_state.modal = UiModal::CastDevices;
-        return;
-    }
-
-    // Both Left & Right sticks go Next / Previous Track
-    if (kDown & kStickRight) {
+    // Discrete Face Buttons: A / D-Pad Right = Next Track; Y / D-Pad Left = Prev Track
+    if (kDown & kBtnNext) {
         nextTrack(false);
     }
 
-    if (kDown & kStickLeft) {
+    if (kDown & kBtnPrev) {
         prevTrack();
     }
 
-    // Back trigger (ZL / ZR): tap = +15s fast forward; hold = continuous fast-forward scrub
+    // Discrete Face Buttons: X / D-Pad Up = Volume Up; B / D-Pad Down = Volume Down
+    if (kDown & kBtnVolUp) {
+        adjustVolume(0.05f);
+        m_lastVolRepeatTick = now;
+    } else if ((kHeld & kBtnVolUp) && (now - m_lastVolRepeatTick >= 140)) {
+        adjustVolume(0.05f);
+        m_lastVolRepeatTick = now;
+    }
+
+    if (kDown & kBtnVolDown) {
+        adjustVolume(-0.05f);
+        m_lastVolRepeatTick = now;
+    } else if ((kHeld & kBtnVolDown) && (now - m_lastVolRepeatTick >= 140)) {
+        adjustVolume(-0.05f);
+        m_lastVolRepeatTick = now;
+    }
+
+    // Rail SR: tap = +15s fast forward; hold = continuous fast-forward scrub
     if (kDown & kBtnFastFwd) {
         m_ffHoldStart = now;
         m_ffScrubbed = false;
@@ -833,7 +928,7 @@ void App::processInput(PadState& pad) {
         m_state.scrubbing_ff = false;
     }
 
-    // Front bumper (L / R): tap = -15s rewind; hold = continuous rewind scrub
+    // Rail SL: tap = -15s rewind; hold = continuous rewind scrub
     if (kDown & kBtnRewind) {
         m_rwHoldStart = now;
         m_rwScrubbed = false;
@@ -858,59 +953,6 @@ void App::processInput(PadState& pad) {
             showToast("Rewind -15s", 1200);
         }
         m_state.scrubbing_rw = false;
-    }
-
-    // Volume Up / Down (either stick Up / Down)
-    if (kDown & kStickUp) {
-        adjustVolume(0.05f);
-        m_lastVolRepeatTick = now;
-    } else if ((kHeld & kStickUp) && (now - m_lastVolRepeatTick >= 140)) {
-        adjustVolume(0.05f);
-        m_lastVolRepeatTick = now;
-    }
-
-    if (kDown & kStickDown) {
-        adjustVolume(-0.05f);
-        m_lastVolRepeatTick = now;
-    } else if ((kHeld & kStickDown) && (now - m_lastVolRepeatTick >= 140)) {
-        adjustVolume(-0.05f);
-        m_lastVolRepeatTick = now;
-    }
-
-    // Open Modals
-    if (kDown & kBtnPlaylists) {
-        m_state.playlists = m_library.getPlaylists();
-        m_state.browser_playlist_cursor = 0;
-        for (size_t i = 0; i < m_state.playlists.size(); ++i) {
-            if (m_state.playlists[i].id == m_state.active_playlist_id) {
-                m_state.browser_playlist_cursor = static_cast<int>(i);
-                break;
-            }
-        }
-        m_state.browser_focus_tracks = false;
-        m_state.modal = UiModal::Playlists;
-    }
-
-    if (kDown & kBtnPair) {
-        if (!m_state.active_playlist_id.empty()) {
-            startPairing(m_state.active_playlist_id);
-        } else if (!m_state.playlists.empty()) {
-            startPairing(m_state.playlists[0].id);
-        } else {
-            showToast("Create a playlist first via the Web Manager!");
-        }
-    }
-
-    if (menuTap) {
-        m_state.modal = UiModal::ServerQr;
-    }
-
-    if (kDown & kBtnRepeat) {
-        cycleRepeatMode();
-    }
-
-    if (kDown & kBtnShuffle) {
-        toggleShuffle();
     }
 }
 
@@ -971,6 +1013,16 @@ void App::processTouch() {
                     }
                     break;
                 }
+                case TouchAction::OpenMainMenu:
+                    m_state.playlists = m_library.getPlaylists();
+                    m_state.cards = m_library.getCards();
+                    m_state.main_menu_cursor = 0;
+                    m_state.modal = UiModal::MainMenu;
+                    break;
+                case TouchAction::SelectMainMenuIndex:
+                    m_state.main_menu_cursor = res.index;
+                    activateMainMenuItem(res.index);
+                    break;
                 case TouchAction::OpenPlaylists:
                     m_state.playlists = m_library.getPlaylists();
                     m_state.modal = UiModal::Playlists;
