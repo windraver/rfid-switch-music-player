@@ -1,0 +1,24 @@
+# Build outputs & intermediate files
+build/
+releases/
+*.o
+*.d
+*.elf
+*.map
+*.nso
+*.nacp
+*.nro
+
+# NEVER commit console keys or key-encrypted NSP packages
+*.keys
+*.dat
+*.nsp
+nsp/stage/
+nsp/out/
+nsp/prod.keys
+nsp/hacbrewpack*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
