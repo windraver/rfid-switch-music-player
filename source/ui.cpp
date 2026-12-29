@@ -1439,7 +1439,18 @@ void UiRenderer::drawCastModal(const UiState& state) {
 
     std::string subStatus = state.cast.connected
         ? ("Active: " + state.cast.device_name + " (" + state.cast.device_ip + ")")
-        : (state.cast.connecting ? state.cast.status_message : "Active: Switch Speakers (Local)");
+        : (state.cast.connecting ? state.cast.status_message
+                                 : (!state.cast.status_message.empty() && state.cast.status_message != "Not connected" &&
+                                    state.cast.status_message != "Switch Speakers"
+                                        ? state.cast.status_message
+                                        : "Active: Switch Speakers (Local)"));
+    if (!state.cast_devices.empty()) {
+        subStatus += "  •  " + std::to_string(state.cast_devices.size()) + " found";
+        if (state.cast_devices.size() >= 6) {
+            subStatus += " (" + std::to_string(state.cast_cursor + 1) + "/" +
+                         std::to_string(1 + state.cast_devices.size()) + " — Stick to scroll)";
+        }
+    }
     drawText(m_fontSmall, subStatus, mx + 28, my + 62, {128, 216, 255, 255}, mw - 56);
 
     // Row 0: Switch Speakers (Local) + Rows 1..N: Discovered/Saved Cast Speakers

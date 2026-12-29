@@ -80,9 +80,17 @@ public:
     bool isActive() const;
     bool consumeTrackFinished();
 
+    // Live Cast & HTTP streaming debug log (accessible via /api/cast/log)
+    void logEvent(const std::string& msg);
+    std::vector<std::string> getDebugLog() const;
+    void clearDebugLog();
+
     // Pure wire helpers (public for unit testing)
-    static std::vector<uint8_t> buildMdnsQueryPacket(const std::string& serviceName = "_googlecast._tcp.local");
-    static std::vector<CastDevice> parseMdnsResponsePacket(const uint8_t* data, size_t len);
+    static std::vector<uint8_t> buildMdnsQueryPacket(const std::string& serviceName = "_googlecast._tcp.local",
+                                                     uint16_t qtype = 12,
+                                                     bool unicastResponse = true);
+    static std::vector<CastDevice> parseMdnsResponsePacket(const uint8_t* data, size_t len,
+                                                           const std::string& fallbackIp = "");
     static std::vector<uint8_t> encodeCastMessage(const CastMessage& msg);
     static bool decodeCastMessage(const uint8_t* data, size_t len, CastMessage& outMsg);
 
@@ -122,4 +130,8 @@ private:
     bool m_trackFinished = false;
     uint64_t m_lastMediaPosUpdateMs = 0;
     double m_lastReportedPosSec = 0.0;
+
+    mutable std::mutex m_logMutex;
+    std::deque<std::string> m_debugLog;
+    uint64_t m_logStartMs = 0;
 };

@@ -424,6 +424,23 @@ void testCastProtocolAndMdns() {
         EXPECT(devs[0].ip == "192.168.1.77" && devs[0].port == 32091, "mDNS SRV dynamic port & A record parsed");
     }
 
+    // Legacy mDNS test: packet without A record uses sender fallback IP (e.g., older Insignia speakers)
+    std::vector<uint8_t> noAResp(resp.begin(), resp.end() - 16);
+    noAResp[7] = 3; // ANCOUNT = 3 (PTR, SRV, TXT only)
+    auto legacyDevs = CastClient::parseMdnsResponsePacket(noAResp.data(), noAResp.size(), "192.168.1.88");
+    EXPECT(legacyDevs.size() == 1 && legacyDevs[0].ip == "192.168.1.88" && legacyDevs[0].port == 32091,
+           "mDNS parser falls back to UDP source IP when legacy speaker omits A record");
+
+    auto qmPkt = CastClient::buildMdnsQueryPacket("_googlecast._tcp.local", 12, false);
+    EXPECT(qmPkt.size() > 16 && qmPkt[qmPkt.size() - 2] == 0x00 && qmPkt[qmPkt.size() - 1] == 0x01,
+           "mDNS QM multicast query clears QU bit for legacy Cast devices");
+
+    // Verify mDNS query packets (QR==0, e.g. Known-Answer PTR lists from phones/hubs) are ignored
+    std::vector<uint8_t> kaQuery = resp;
+    kaQuery[2] = 0x00; // QR = 0 (Query)
+    auto ignoredDevs = CastClient::parseMdnsResponsePacket(kaQuery.data(), kaQuery.size(), "192.168.86.32");
+    EXPECT(ignoredDevs.empty(), "mDNS parser ignores QR=0 Known-Answer query packets");
+
     // 5. Malformed circular DNS pointer must not infinite loop
     std::vector<uint8_t> loopPkt = {
         0, 0, 0x84, 0, 0, 1, 0, 0, 0, 0, 0, 0,

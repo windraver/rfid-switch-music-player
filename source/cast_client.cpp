@@ -7,6 +7,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -19,6 +20,7 @@
 #include "json.hpp"
 
 #ifdef __SWITCH__
+#include <switch.h>
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/entropy.h>
 #include <mbedtls/error.h>
@@ -141,7 +143,7 @@ int bioRecvTimeoutCb(void* ctx, unsigned char* buf, size_t len, uint32_t timeout
 
     int ready = select(bio->fd + 1, &rfds, nullptr, nullptr, &tv);
     if (ready == 0) {
-        return MBEDTLS_ERR_SSL_TIMEOUT;
+        return MBEDTLS_ERR_SSL_WANT_READ;
     }
     if (ready < 0) {
         if (errno == EINTR) return MBEDTLS_ERR_SSL_WANT_READ;
@@ -207,6 +209,9 @@ int connectTcpWithTimeout(const std::string& ip, uint16_t port, int timeoutMs) {
     }
 
     if (flags >= 0) fcntl(fd, F_SETFL, flags);
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
     return fd;
 }
 
@@ -228,22 +233,22 @@ bool sslWriteAll(mbedtls_ssl_context* ssl, const uint8_t* data, size_t len) {
     return true;
 }
 
-// Returns: 1 = message read, 0 = timeout (no message yet), -1 = fatal error / disconnect
+// Returns: 1 = message read, 0 = idle (no message yet), < 0 = fatal error code
 int sslReadCastMessage(mbedtls_ssl_context* ssl, CastMessage& outMsg) {
     uint8_t lenBuf[4] = {};
     size_t got = 0;
+    int partialTimeouts = 0;
     while (got < 4) {
         int r = mbedtls_ssl_read(ssl, lenBuf + got, 4 - got);
         if (r > 0) {
             got += static_cast<size_t>(r);
-        } else if (r == MBEDTLS_ERR_SSL_TIMEOUT) {
-            if (got == 0) return 0; // Idle timeout
-            continue;
-        } else if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) {
-            if (got == 0) return 0;
+            partialTimeouts = 0;
+        } else if (r == MBEDTLS_ERR_SSL_TIMEOUT || r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            if (got == 0) return 0; // Idle
+            if (++partialTimeouts > 30) return r;
             continue;
         } else {
-            return -1;
+            return (r == 0) ? MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY : r;
         }
     }
 
@@ -252,7 +257,7 @@ int sslReadCastMessage(mbedtls_ssl_context* ssl, CastMessage& outMsg) {
                       (static_cast<uint32_t>(lenBuf[2]) << 8) |
                       static_cast<uint32_t>(lenBuf[3]);
     if (msgLen == 0 || msgLen > 256 * 1024) {
-        return -1;
+        return -2;
     }
 
     std::vector<uint8_t> body(msgLen);
@@ -264,13 +269,13 @@ int sslReadCastMessage(mbedtls_ssl_context* ssl, CastMessage& outMsg) {
             bodyGot += static_cast<size_t>(r);
             timeouts = 0;
         } else if (r == MBEDTLS_ERR_SSL_TIMEOUT || r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) {
-            if (++timeouts > 20) return -1;
+            if (++timeouts > 40) return r;
         } else {
-            return -1;
+            return (r == 0) ? MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY : r;
         }
     }
 
-    return CastClient::decodeCastMessage(body.data(), body.size(), outMsg) ? 1 : -1;
+    return CastClient::decodeCastMessage(body.data(), body.size(), outMsg) ? 1 : -3;
 }
 #endif
 
@@ -288,7 +293,33 @@ uint64_t CastClient::nowMs() {
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
-std::vector<uint8_t> CastClient::buildMdnsQueryPacket(const std::string& serviceName) {
+void CastClient::logEvent(const std::string& msg) {
+    uint64_t now = nowMs();
+    std::lock_guard<std::mutex> lock(m_logMutex);
+    if (m_logStartMs == 0) m_logStartMs = now;
+    double sec = static_cast<double>(now - m_logStartMs) / 1000.0;
+    char prefix[32];
+    std::snprintf(prefix, sizeof(prefix), "[%7.2fs] ", sec);
+    m_debugLog.push_back(std::string(prefix) + msg);
+    while (m_debugLog.size() > 160) {
+        m_debugLog.pop_front();
+    }
+}
+
+std::vector<std::string> CastClient::getDebugLog() const {
+    std::lock_guard<std::mutex> lock(m_logMutex);
+    return std::vector<std::string>(m_debugLog.begin(), m_debugLog.end());
+}
+
+void CastClient::clearDebugLog() {
+    std::lock_guard<std::mutex> lock(m_logMutex);
+    m_debugLog.clear();
+    m_logStartMs = nowMs();
+}
+
+std::vector<uint8_t> CastClient::buildMdnsQueryPacket(const std::string& serviceName,
+                                                      uint16_t qtype,
+                                                      bool unicastResponse) {
     std::vector<uint8_t> pkt = {
         0x00, 0x00, // Transaction ID
         0x00, 0x00, // Standard query flags
@@ -313,125 +344,169 @@ std::vector<uint8_t> CastClient::buildMdnsQueryPacket(const std::string& service
     }
     pkt.push_back(0x00); // Root label
 
-    // QTYPE = PTR (12), QCLASS = IN (1) | QU unicast-response bit (0x8000)
-    pkt.push_back(0x00);
-    pkt.push_back(0x0C);
-    pkt.push_back(0x80);
+    // QTYPE (e.g. PTR=12, SRV=33, TXT=16, ANY=255), QCLASS = IN (1) | optional QU bit (0x8000)
+    pkt.push_back(static_cast<uint8_t>((qtype >> 8) & 0xFF));
+    pkt.push_back(static_cast<uint8_t>(qtype & 0xFF));
+    pkt.push_back(unicastResponse ? 0x80 : 0x00);
     pkt.push_back(0x01);
     return pkt;
 }
 
-std::vector<CastDevice> CastClient::parseMdnsResponsePacket(const uint8_t* data, size_t len) {
-    std::vector<CastDevice> out;
-    if (!data || len < 12) return out;
+namespace {
 
-    uint16_t qdCount = static_cast<uint16_t>((data[4] << 8) | data[5]);
-    uint16_t anCount = static_cast<uint16_t>((data[6] << 8) | data[7]);
-    uint16_t nsCount = static_cast<uint16_t>((data[8] << 8) | data[9]);
-    uint16_t arCount = static_cast<uint16_t>((data[10] << 8) | data[11]);
+struct MdnsPartialService {
+    std::string instance;
+    std::string targetHost;
+    uint16_t port = 0;
+    std::string friendlyName;
+    std::string model;
+    std::string id;
+    std::string fallbackIp;
+    bool queriedDetails = false;
+};
 
-    size_t pos = 12;
-    for (uint16_t i = 0; i < qdCount; ++i) {
-        std::string qname;
-        if (!readDnsName(data, len, pos, qname)) return out;
-        if (pos + 4 > len) return out;
-        pos += 4;
-    }
-
-    struct PartialService {
-        std::string instance;
-        std::string targetHost;
-        uint16_t port = 0;
-        std::string friendlyName;
-        std::string model;
-        std::string id;
-    };
-
-    std::map<std::string, PartialService> services;
+struct MdnsAccumulator {
+    std::map<std::string, MdnsPartialService> services;
     std::map<std::string, std::string> hostToIp;
 
-    uint32_t totalRR = static_cast<uint32_t>(anCount) + nsCount + arCount;
-    for (uint32_t i = 0; i < totalRR && pos < len; ++i) {
-        std::string rrName;
-        if (!readDnsName(data, len, pos, rrName)) break;
-        if (pos + 10 > len) break;
+    void ingestPacket(const uint8_t* data, size_t len, const std::string& srcIp) {
+        if (!data || len < 12) return;
+        // Ignore mDNS queries (QR bit == 0) so Known-Answer PTR lists from other devices never poison entries
+        if ((data[2] & 0x80) == 0) return;
 
-        uint16_t rrType = static_cast<uint16_t>((data[pos] << 8) | data[pos + 1]);
-        uint16_t rdLen  = static_cast<uint16_t>((data[pos + 8] << 8) | data[pos + 9]);
-        pos += 10;
-        if (pos + rdLen > len) break;
+        uint16_t qdCount = static_cast<uint16_t>((data[4] << 8) | data[5]);
+        uint16_t anCount = static_cast<uint16_t>((data[6] << 8) | data[7]);
+        uint16_t nsCount = static_cast<uint16_t>((data[8] << 8) | data[9]);
+        uint16_t arCount = static_cast<uint16_t>((data[10] << 8) | data[11]);
 
-        size_t rdataStart = pos;
-        std::string key = toLowerStr(rrName);
-
-        if (rrType == 12) {
-            // PTR
-            size_t tmp = rdataStart;
-            std::string inst;
-            if (readDnsName(data, len, tmp, inst) && !inst.empty()) {
-                std::string ikey = toLowerStr(inst);
-                services[ikey].instance = inst;
-            }
-        } else if (rrType == 33 && rdLen >= 6) {
-            // SRV: priority(2), weight(2), port(2), target(name)
-            uint16_t port = static_cast<uint16_t>((data[rdataStart + 4] << 8) | data[rdataStart + 5]);
-            size_t tmp = rdataStart + 6;
-            std::string target;
-            if (readDnsName(data, len, tmp, target)) {
-                auto& s = services[key];
-                if (s.instance.empty()) s.instance = rrName;
-                s.port = port;
-                s.targetHost = toLowerStr(target);
-            }
-        } else if (rrType == 16) {
-            // TXT: length-prefixed key=value strings
-            auto& s = services[key];
-            if (s.instance.empty()) s.instance = rrName;
-            size_t tpos = rdataStart;
-            size_t tend = rdataStart + rdLen;
-            while (tpos < tend) {
-                uint8_t slen = data[tpos++];
-                if (tpos + slen > tend) break;
-                std::string kv(reinterpret_cast<const char*>(data + tpos), slen);
-                tpos += slen;
-                size_t eq = kv.find('=');
-                if (eq != std::string::npos) {
-                    std::string k = kv.substr(0, eq);
-                    std::string v = kv.substr(eq + 1);
-                    if (k == "fn") s.friendlyName = v;
-                    else if (k == "md") s.model = v;
-                    else if (k == "id") s.id = v;
-                }
-            }
-        } else if (rrType == 1 && rdLen == 4) {
-            // A record: IPv4
-            char ipBuf[32];
-            std::snprintf(ipBuf, sizeof(ipBuf), "%u.%u.%u.%u",
-                          data[rdataStart], data[rdataStart + 1],
-                          data[rdataStart + 2], data[rdataStart + 3]);
-            hostToIp[key] = ipBuf;
+        size_t pos = 12;
+        for (uint16_t i = 0; i < qdCount; ++i) {
+            std::string qname;
+            if (!readDnsName(data, len, pos, qname)) return;
+            if (pos + 4 > len) return;
+            pos += 4;
         }
 
-        pos = rdataStart + rdLen;
+        uint32_t totalRR = static_cast<uint32_t>(anCount) + nsCount + arCount;
+        for (uint32_t i = 0; i < totalRR && pos < len; ++i) {
+            std::string rrName;
+            if (!readDnsName(data, len, pos, rrName)) break;
+            if (pos + 10 > len) break;
+
+            uint16_t rrType = static_cast<uint16_t>((data[pos] << 8) | data[pos + 1]);
+            uint16_t rdLen  = static_cast<uint16_t>((data[pos + 8] << 8) | data[pos + 9]);
+            pos += 10;
+            if (pos + rdLen > len) break;
+
+            size_t rdataStart = pos;
+            std::string key = toLowerStr(rrName);
+
+            if (rrType == 12) {
+                // PTR
+                size_t tmp = rdataStart;
+                std::string inst;
+                if (readDnsName(data, len, tmp, inst) && !inst.empty()) {
+                    std::string ikey = toLowerStr(inst);
+                    if (ikey.find("_googlecast._tcp") != std::string::npos) {
+                        auto& s = services[ikey];
+                        s.instance = inst;
+                        if (s.fallbackIp.empty() && !srcIp.empty()) s.fallbackIp = srcIp;
+                    }
+                }
+            } else if (rrType == 33 && rdLen >= 6) {
+                // SRV: priority(2), weight(2), port(2), target(name)
+                if (key.find("_googlecast._tcp") != std::string::npos) {
+                    uint16_t port = static_cast<uint16_t>((data[rdataStart + 4] << 8) | data[rdataStart + 5]);
+                    size_t tmp = rdataStart + 6;
+                    std::string target;
+                    if (readDnsName(data, len, tmp, target)) {
+                        auto& s = services[key];
+                        if (s.instance.empty()) s.instance = rrName;
+                        s.port = port;
+                        s.targetHost = toLowerStr(target);
+                        if (s.fallbackIp.empty() && !srcIp.empty()) s.fallbackIp = srcIp;
+                    }
+                }
+            } else if (rrType == 16) {
+                // TXT: length-prefixed key=value strings
+                if (key.find("_googlecast._tcp") != std::string::npos) {
+                    auto& s = services[key];
+                    if (s.instance.empty()) s.instance = rrName;
+                    if (s.fallbackIp.empty() && !srcIp.empty()) s.fallbackIp = srcIp;
+                    size_t tpos = rdataStart;
+                    size_t tend = rdataStart + rdLen;
+                    while (tpos < tend) {
+                        uint8_t slen = data[tpos++];
+                        if (tpos + slen > tend) break;
+                        std::string kv(reinterpret_cast<const char*>(data + tpos), slen);
+                        tpos += slen;
+                        size_t eq = kv.find('=');
+                        if (eq != std::string::npos) {
+                            std::string k = kv.substr(0, eq);
+                            std::string v = kv.substr(eq + 1);
+                            if (k == "fn") s.friendlyName = v;
+                            else if (k == "md") s.model = v;
+                            else if (k == "id") s.id = v;
+                        }
+                    }
+                }
+            } else if (rrType == 1 && rdLen == 4) {
+                // A record: IPv4
+                char ipBuf[32];
+                std::snprintf(ipBuf, sizeof(ipBuf), "%u.%u.%u.%u",
+                              data[rdataStart], data[rdataStart + 1],
+                              data[rdataStart + 2], data[rdataStart + 3]);
+                hostToIp[key] = ipBuf;
+            }
+
+            pos = rdataStart + rdLen;
+        }
     }
 
-    for (const auto& kv : services) {
-        const auto& s = kv.second;
-        if (s.port == 0 || s.targetHost.empty()) continue;
-        auto ipIt = hostToIp.find(s.targetHost);
-        if (ipIt == hostToIp.end() || ipIt->second.empty()) continue;
+    std::vector<CastDevice> buildDevices() const {
+        std::vector<CastDevice> out;
+        for (const auto& kv : services) {
+            const auto& s = kv.second;
+            std::string ip;
+            if (!s.targetHost.empty()) {
+                auto ipIt = hostToIp.find(s.targetHost);
+                if (ipIt != hostToIp.end() && !ipIt->second.empty()) {
+                    ip = ipIt->second;
+                }
+            }
+            if (ip.empty()) {
+                ip = s.fallbackIp;
+            }
+            if (ip.empty()) continue;
 
-        CastDevice dev;
-        dev.id = !s.id.empty() ? s.id : (ipIt->second + ":" + std::to_string(s.port));
-        dev.name = !s.friendlyName.empty() ? s.friendlyName : s.instance;
-        dev.model = !s.model.empty() ? s.model : "Google Cast";
-        dev.ip = ipIt->second;
-        dev.port = s.port;
-        dev.is_group = (toLowerStr(dev.model).find("group") != std::string::npos);
-        out.push_back(std::move(dev));
+            uint16_t port = (s.port > 0) ? s.port : 8009;
+            CastDevice dev;
+            dev.id = !s.id.empty() ? s.id : (ip + ":" + std::to_string(port));
+            if (!s.friendlyName.empty()) {
+                dev.name = s.friendlyName;
+            } else if (!s.instance.empty()) {
+                size_t dot = s.instance.find("._googlecast");
+                dev.name = (dot != std::string::npos) ? s.instance.substr(0, dot) : s.instance;
+            } else {
+                dev.name = ip;
+            }
+            dev.model = !s.model.empty() ? s.model : "Google Cast";
+            dev.ip = ip;
+            dev.port = port;
+            dev.is_group = (toLowerStr(dev.model).find("group") != std::string::npos);
+            out.push_back(std::move(dev));
+        }
+        return out;
     }
+};
 
-    return out;
+} // namespace
+
+std::vector<CastDevice> CastClient::parseMdnsResponsePacket(const uint8_t* data, size_t len,
+                                                            const std::string& fallbackIp) {
+    MdnsAccumulator acc;
+    acc.ingestPacket(data, len, fallbackIp);
+    return acc.buildDevices();
 }
 
 std::vector<uint8_t> CastClient::encodeCastMessage(const CastMessage& msg) {
@@ -508,28 +583,95 @@ std::vector<CastDevice> CastClient::getDevices() const {
 }
 
 void CastClient::scanThreadFunc(std::vector<CastDevice> savedDevices) {
-    std::vector<CastDevice> found;
-
-    auto addOrMerge = [&](const CastDevice& dev) {
-        for (auto& existing : found) {
-            if (existing.ip == dev.ip && existing.port == dev.port) {
-                if (existing.saved && !dev.saved) {
-                    existing.name = dev.name;
-                    existing.model = dev.model;
-                    existing.is_group = dev.is_group;
-                }
-                return;
-            }
-        }
-        found.push_back(dev);
-    };
-
-    for (auto d : savedDevices) {
-        d.saved = true;
-        addOrMerge(d);
+    // Seed with previously discovered speakers from this session so transient Wi-Fi drops don't make speakers vanish
+    std::vector<CastDevice> prevDiscovered;
+    {
+        std::lock_guard<std::mutex> lock(m_devicesMutex);
+        prevDiscovered = m_devices;
     }
 
+    auto publishDevices = [&](const MdnsAccumulator& acc) {
+        std::vector<CastDevice> found;
+        auto addOrMerge = [&](const CastDevice& dev) {
+            for (auto& existing : found) {
+                if (existing.ip == dev.ip && existing.port == dev.port) {
+                    if (!dev.saved) {
+                        existing.name = dev.name;
+                        existing.model = dev.model;
+                        existing.is_group = dev.is_group;
+                    }
+                    return;
+                }
+            }
+            found.push_back(dev);
+        };
+
+        for (auto d : savedDevices) {
+            d.saved = true;
+            addOrMerge(d);
+        }
+        for (const auto& d : prevDiscovered) {
+            if (!d.saved) addOrMerge(d);
+        }
+        for (const auto& d : acc.buildDevices()) {
+            addOrMerge(d);
+        }
+
+        std::sort(found.begin(), found.end(), [](const CastDevice& a, const CastDevice& b) {
+            return toLowerStr(a.name) < toLowerStr(b.name);
+        });
+
+        std::lock_guard<std::mutex> lock(m_devicesMutex);
+        m_devices = std::move(found);
+    };
+
+    // Determine local Wi-Fi IPv4 interface on Switch so multicast send/join uses the right NIC
+    struct in_addr localIfAddr {};
+    localIfAddr.s_addr = INADDR_ANY;
+#ifdef __SWITCH__
+    {
+        u32 nip = 0;
+        if (R_SUCCEEDED(nifmGetCurrentIpAddress(&nip)) && nip != 0) {
+            localIfAddr.s_addr = nip;
+        }
+    }
+#endif
+
+    auto setupUdpBufAndNonBlock = [&](int sfd) {
+        int rcvBuf = 131072; // 128 KB so 20+ Cast devices replying in a burst never overflow Switch UDP buffer
+        setsockopt(sfd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
+        int flags = fcntl(sfd, F_GETFL, 0);
+        if (flags >= 0) fcntl(sfd, F_SETFL, flags | O_NONBLOCK);
+        if (localIfAddr.s_addr != INADDR_ANY) {
+            setsockopt(sfd, IPPROTO_IP, IP_MULTICAST_IF, &localIfAddr, sizeof(localIfAddr));
+        }
+    };
+
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    int mcastFd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (mcastFd >= 0) {
+        int reuse = 1;
+        setsockopt(mcastFd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+#ifdef SO_REUSEPORT
+        setsockopt(mcastFd, SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse));
+#endif
+        struct sockaddr_in mbind {};
+        mbind.sin_family = AF_INET;
+        mbind.sin_addr.s_addr = INADDR_ANY;
+        mbind.sin_port = htons(5353);
+        if (bind(mcastFd, reinterpret_cast<struct sockaddr*>(&mbind), sizeof(mbind)) == 0) {
+            struct ip_mreq mreq {};
+            inet_pton(AF_INET, "224.0.0.251", &mreq.imr_multiaddr);
+            mreq.imr_interface = localIfAddr;
+            setsockopt(mcastFd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
+            setupUdpBufAndNonBlock(mcastFd);
+        } else {
+            close(mcastFd);
+            mcastFd = -1;
+        }
+    }
+
+    MdnsAccumulator acc;
     if (fd >= 0) {
         int reuse = 1;
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
@@ -539,60 +681,101 @@ void CastClient::scanThreadFunc(std::vector<CastDevice> savedDevices) {
         bindAddr.sin_addr.s_addr = INADDR_ANY;
         bindAddr.sin_port = 0; // Ephemeral port for unicast QU replies
         bind(fd, reinterpret_cast<struct sockaddr*>(&bindAddr), sizeof(bindAddr));
+        setupUdpBufAndNonBlock(fd);
 
         struct sockaddr_in mdnsAddr {};
         mdnsAddr.sin_family = AF_INET;
         mdnsAddr.sin_port = htons(5353);
         inet_pton(AF_INET, "224.0.0.251", &mdnsAddr.sin_addr);
 
-        auto query = buildMdnsQueryPacket("_googlecast._tcp.local");
-        sendto(fd, query.data(), query.size(), 0,
+        // Stagger QU (from ephemeral port) and QM (from port 5353) waves so 20+ speakers don't flood the buffer
+        auto queryQu = buildMdnsQueryPacket("_googlecast._tcp.local", 12, true);
+        auto queryQm = buildMdnsQueryPacket("_googlecast._tcp.local", 12, false);
+        sendto(fd, queryQu.data(), queryQu.size(), 0,
                reinterpret_cast<struct sockaddr*>(&mdnsAddr), sizeof(mdnsAddr));
 
         uint64_t startMs = nowMs();
-        bool sentSecond = false;
+        uint64_t lastPublishMs = startMs;
+        int wave = 0;
         uint8_t buf[4096];
 
-        while (nowMs() - startMs < 1800) {
-            if (!sentSecond && (nowMs() - startMs >= 350)) {
-                sendto(fd, query.data(), query.size(), 0,
+        auto drainSock = [&](int sfd) {
+            for (int burst = 0; burst < 64; ++burst) {
+                struct sockaddr_in srcAddr {};
+                socklen_t srcLen = sizeof(srcAddr);
+                ssize_t n = recvfrom(sfd, buf, sizeof(buf), 0,
+                                     reinterpret_cast<struct sockaddr*>(&srcAddr), &srcLen);
+                if (n <= 0) break;
+                if (n > 12) {
+                    char ipStr[32] = "";
+                    inet_ntop(AF_INET, &srcAddr.sin_addr, ipStr, sizeof(ipStr));
+                    acc.ingestPacket(buf, static_cast<size_t>(n), ipStr);
+                }
+            }
+        };
+
+        while (nowMs() - startMs < 3200) {
+            uint64_t elapsed = nowMs() - startMs;
+            if (wave == 0 && elapsed >= 500) {
+                int qSock = (mcastFd >= 0) ? mcastFd : fd;
+                sendto(qSock, queryQm.data(), queryQm.size(), 0,
                        reinterpret_cast<struct sockaddr*>(&mdnsAddr), sizeof(mdnsAddr));
-                sentSecond = true;
+                wave = 1;
+            } else if (wave == 1 && elapsed >= 1350) {
+                sendto(fd, queryQu.data(), queryQu.size(), 0,
+                       reinterpret_cast<struct sockaddr*>(&mdnsAddr), sizeof(mdnsAddr));
+                wave = 2;
+            } else if (wave == 2 && elapsed >= 2200) {
+                int qSock = (mcastFd >= 0) ? mcastFd : fd;
+                sendto(qSock, queryQm.data(), queryQm.size(), 0,
+                       reinterpret_cast<struct sockaddr*>(&mdnsAddr), sizeof(mdnsAddr));
+                wave = 3;
+            }
+
+            // Follow-up SRV/TXT query for any PTR that arrived without full details
+            for (auto& kv : acc.services) {
+                auto& s = kv.second;
+                if (!s.queriedDetails && !s.instance.empty() && (s.port == 0 || s.friendlyName.empty())) {
+                    s.queriedDetails = true;
+                    auto qSrv = buildMdnsQueryPacket(s.instance, 33, true);
+                    auto qTxt = buildMdnsQueryPacket(s.instance, 16, true);
+                    sendto(fd, qSrv.data(), qSrv.size(), 0,
+                           reinterpret_cast<struct sockaddr*>(&mdnsAddr), sizeof(mdnsAddr));
+                    sendto(fd, qTxt.data(), qTxt.size(), 0,
+                           reinterpret_cast<struct sockaddr*>(&mdnsAddr), sizeof(mdnsAddr));
+                }
             }
 
             fd_set rfds;
             FD_ZERO(&rfds);
             FD_SET(fd, &rfds);
+            int maxFd = fd;
+            if (mcastFd >= 0) {
+                FD_SET(mcastFd, &rfds);
+                if (mcastFd > maxFd) maxFd = mcastFd;
+            }
             struct timeval tv {};
             tv.tv_sec = 0;
-            tv.tv_usec = 150000;
+            tv.tv_usec = 120000;
 
-            int ready = select(fd + 1, &rfds, nullptr, nullptr, &tv);
+            int ready = select(maxFd + 1, &rfds, nullptr, nullptr, &tv);
             if (ready > 0) {
-                struct sockaddr_in srcAddr {};
-                socklen_t srcLen = sizeof(srcAddr);
-                ssize_t n = recvfrom(fd, buf, sizeof(buf), 0,
-                                     reinterpret_cast<struct sockaddr*>(&srcAddr), &srcLen);
-                if (n > 12) {
-                    auto parsed = parseMdnsResponsePacket(buf, static_cast<size_t>(n));
-                    for (auto& d : parsed) {
-                        addOrMerge(d);
-                    }
-                }
+                if (FD_ISSET(fd, &rfds)) drainSock(fd);
+                if (mcastFd >= 0 && FD_ISSET(mcastFd, &rfds)) drainSock(mcastFd);
+            }
+
+            if (nowMs() - lastPublishMs >= 400) {
+                publishDevices(acc);
+                lastPublishMs = nowMs();
             }
         }
         close(fd);
     }
-
-    // Sort: groups & discovered speakers alphabetically
-    std::sort(found.begin(), found.end(), [](const CastDevice& a, const CastDevice& b) {
-        return toLowerStr(a.name) < toLowerStr(b.name);
-    });
-
-    {
-        std::lock_guard<std::mutex> lock(m_devicesMutex);
-        m_devices = std::move(found);
+    if (mcastFd >= 0) {
+        close(mcastFd);
     }
+
+    publishDevices(acc);
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_status.scanning = false;
@@ -747,8 +930,20 @@ void CastClient::castThreadFunc(CastDevice target) {
     m_sessionRunning.store(false);
 #else
     uint16_t port = target.port > 0 ? target.port : 8009;
+    int reconnectAttempts = 0;
+    constexpr int kMaxReconnectAttempts = 4;
+
+    while (m_sessionRunning.load()) {
+    logEvent("CAST connecting TCP to " + target.ip + ":" + std::to_string(port) +
+             " (" + target.name + ", attempt " + std::to_string(reconnectAttempts + 1) + ")");
     int fd = connectTcpWithTimeout(target.ip, port, 4000);
     if (fd < 0) {
+        logEvent("CAST TCP connect failed (errno=" + std::to_string(errno) + ")");
+        if (reconnectAttempts > 0 && reconnectAttempts < kMaxReconnectAttempts && m_sessionRunning.load()) {
+            ++reconnectAttempts;
+            for (int w = 0; w < 15 && m_sessionRunning.load(); ++w) usleep(100000);
+            continue;
+        }
         std::lock_guard<std::mutex> lock(m_mutex);
         m_status.connecting = false;
         m_status.connected = false;
@@ -806,7 +1001,9 @@ void CastClient::castThreadFunc(CastDevice target) {
         return;
     }
 
-    // Chromecast uses a self-signed device certificate on the LAN
+    // Chromecast uses a self-signed device certificate on the LAN.
+    // Allow TLS 1.0/1.1/1.2 so older third-party Cast speakers (e.g. Insignia Voice) can handshake cleanly!
+    mbedtls_ssl_conf_min_version(&conf, MBEDTLS_SSL_MAJOR_VERSION_3, MBEDTLS_SSL_MINOR_VERSION_1);
     mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_NONE);
     mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
     mbedtls_ssl_conf_read_timeout(&conf, 150);
@@ -826,7 +1023,7 @@ void CastClient::castThreadFunc(CastDevice target) {
     int hs = 0;
     uint64_t hsStart = nowMs();
     while ((hs = mbedtls_ssl_handshake(&ssl)) != 0) {
-        if (!m_sessionRunning.load() || (nowMs() - hsStart) > 5000) {
+        if (!m_sessionRunning.load() || (nowMs() - hsStart) > 8000) {
             hs = -1;
             break;
         }
@@ -838,17 +1035,30 @@ void CastClient::castThreadFunc(CastDevice target) {
 
     if (hs != 0) {
         cleanup();
+        char errHex[32];
+        std::snprintf(errHex, sizeof(errHex), "-0x%04X", static_cast<unsigned>(-hs));
+        logEvent(std::string("CAST TLS handshake failed: ") + errHex);
+        if (reconnectAttempts > 0 && reconnectAttempts < kMaxReconnectAttempts && m_sessionRunning.load()) {
+            ++reconnectAttempts;
+            for (int w = 0; w < 15 && m_sessionRunning.load(); ++w) usleep(100000);
+            continue;
+        }
         std::lock_guard<std::mutex> lock(m_mutex);
         m_status.connecting = false;
         m_status.connected = false;
-        m_status.status_message = "TLS handshake failed with speaker";
+        m_status.status_message = std::string("TLS handshake failed (") + errHex + ")";
         m_sessionRunning.store(false);
         return;
     }
 
+    logEvent("CAST TLS connected! version=" + std::string(mbedtls_ssl_get_version(&ssl)) +
+             " cipher=" + std::string(mbedtls_ssl_get_ciphersuite(&ssl)));
+
+    std::string senderId = "sender-" + std::to_string(10000 + (nowMs() % 89999));
+
     auto sendJsonMsg = [&](const std::string& dest, const std::string& ns, const json& payload) -> bool {
         CastMessage msg;
-        msg.source_id = "sender-0";
+        msg.source_id = senderId;
         msg.destination_id = dest;
         msg.ns = ns;
         msg.payload_utf8 = payload.dump();
@@ -856,9 +1066,25 @@ void CastClient::castThreadFunc(CastDevice target) {
         return sslWriteAll(&ssl, framed.data(), framed.size());
     };
 
+    auto makeConnectPayload = []() -> json {
+        return json{
+            {"type", "CONNECT"},
+            {"origin", json::object()},
+            {"userAgent", "YotoSwitch"},
+            {"senderInfo", {
+                {"sdkType", 2},
+                {"connectionType", 1},
+                {"version", "15.605.1.3"},
+                {"browserVersion", "44.0.2403.30"},
+                {"platform", 4},
+                {"systemVersion", "Macintosh; Intel Mac OS X10_10_3"}
+            }}
+        };
+    };
+
     // Initial Cast v2 handshake: CONNECT + GET_STATUS
     int reqId = 1;
-    if (!sendJsonMsg("receiver-0", kNsConnection, {{"type", "CONNECT"}}) ||
+    if (!sendJsonMsg("receiver-0", kNsConnection, makeConnectPayload()) ||
         !sendJsonMsg("receiver-0", kNsReceiver, {{"type", "GET_STATUS"}, {"requestId", reqId++}})) {
         cleanup();
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -876,11 +1102,14 @@ void CastClient::castThreadFunc(CastDevice target) {
     }
 
     std::string transportId;
+    std::string sessionId;
+    uint64_t transportConnectedMs = 0;
     int64_t mediaSessionId = -1;
     bool launchRequested = false;
     bool hadActiveMedia = false;
-    uint64_t lastPingSentMs = nowMs();
-    uint64_t lastMediaPollMs = nowMs();
+    uint64_t sessionStartMs = nowMs();
+    uint64_t lastPingSentMs = sessionStartMs;
+    uint64_t lastMediaPollMs = sessionStartMs;
     std::optional<CastMediaRequest> pendingLoad;
 
     auto sendLoad = [&](const CastMediaRequest& req) -> bool {
@@ -898,6 +1127,8 @@ void CastClient::castThreadFunc(CastDevice target) {
             {"requestId", reqId++},
             {"autoplay", req.autoplay},
             {"currentTime", req.start_sec},
+            {"activeTrackIds", json::array()},
+            {"customData", json::object()},
             {"media", {
                 {"contentId", req.url},
                 {"streamType", "BUFFERED"},
@@ -905,7 +1136,11 @@ void CastClient::castThreadFunc(CastDevice target) {
                 {"metadata", metadata}
             }}
         };
+        if (!sessionId.empty()) {
+            loadPayload["sessionId"] = sessionId;
+        }
         hadActiveMedia = false;
+        logEvent("CAST TX LOAD url=" + req.url + " start=" + std::to_string(static_cast<int>(req.start_sec)) + "s");
         return sendJsonMsg(transportId, kNsMedia, loadPayload);
     };
 
@@ -915,13 +1150,14 @@ void CastClient::castThreadFunc(CastDevice target) {
         // 1. Keep-alive PING every 5 seconds
         if (now - lastPingSentMs >= 5000) {
             if (!sendJsonMsg("receiver-0", kNsHeartbeat, {{"type", "PING"}})) {
+                logEvent("CAST TX PING failed (write error)");
                 break;
             }
             lastPingSentMs = now;
         }
 
-        // 2. If transport is ready and we have a queued LOAD, dispatch it now
-        if (!transportId.empty() && pendingLoad.has_value()) {
+        // 2. If transport is ready (with brief settle delay for older receivers) and we have a queued LOAD, dispatch it
+        if (!transportId.empty() && pendingLoad.has_value() && (now - transportConnectedMs >= 180)) {
             if (!sendLoad(*pendingLoad)) break;
             pendingLoad.reset();
         }
@@ -941,11 +1177,11 @@ void CastClient::castThreadFunc(CastDevice target) {
                     {"volume", {{"level", cmd.value}}}
                 });
             } else if (cmd.type == CmdType::LoadMedia) {
-                if (!transportId.empty()) {
+                if (!transportId.empty() && (now - transportConnectedMs >= 180)) {
                     ioOk = sendLoad(cmd.media);
                 } else {
                     pendingLoad = cmd.media;
-                    if (!launchRequested) {
+                    if (transportId.empty() && !launchRequested) {
                         launchRequested = true;
                         ioOk = sendJsonMsg("receiver-0", kNsReceiver, {
                             {"type", "LAUNCH"},
@@ -987,18 +1223,28 @@ void CastClient::castThreadFunc(CastDevice target) {
         }
         if (!ioOk) break;
 
-        // 4. Periodically poll MEDIA_STATUS while playing so progress bar stays tight
-        if (!transportId.empty() && (now - lastMediaPollMs >= 8000)) {
+        // 4. Periodically poll MEDIA_STATUS (every 15s; Cast pushes state changes automatically)
+        if (!transportId.empty() && (now - lastMediaPollMs >= 15000)) {
             if (!sendJsonMsg(transportId, kNsMedia, {{"type", "GET_STATUS"}, {"requestId", reqId++}})) {
                 break;
             }
             lastMediaPollMs = now;
         }
 
+        // Reset reconnect counter once connection has been healthy for >15 seconds
+        if (reconnectAttempts > 0 && (now - sessionStartMs) > 15000) {
+            reconnectAttempts = 0;
+        }
+
         // 5. Read incoming Cast message (150ms timeout)
         CastMessage inMsg;
         int r = sslReadCastMessage(&ssl, inMsg);
-        if (r < 0) break;
+        if (r < 0) {
+            char errHex[32];
+            std::snprintf(errHex, sizeof(errHex), "-0x%04X", static_cast<unsigned>(-r));
+            logEvent(std::string("CAST RX error r=") + errHex + " errno=" + std::to_string(errno));
+            break;
+        }
         if (r == 0) continue;
 
         try {
@@ -1018,10 +1264,12 @@ void CastClient::castThreadFunc(CastDevice target) {
                 }
 
                 std::string foundTransport;
+                std::string foundSession;
                 if (st.contains("applications") && st["applications"].is_array()) {
                     for (const auto& app : st["applications"]) {
                         if (app.value("appId", std::string("")) == kDefaultMediaReceiverAppId) {
                             foundTransport = app.value("transportId", std::string(""));
+                            foundSession = app.value("sessionId", std::string(""));
                             break;
                         }
                     }
@@ -1030,8 +1278,11 @@ void CastClient::castThreadFunc(CastDevice target) {
                 if (!foundTransport.empty()) {
                     if (foundTransport != transportId) {
                         transportId = foundTransport;
+                        sessionId = foundSession;
+                        transportConnectedMs = nowMs();
                         launchRequested = false;
-                        sendJsonMsg(transportId, kNsConnection, {{"type", "CONNECT"}});
+                        logEvent("CAST RX RECEIVER_STATUS: CC1AD845 ready transport=" + transportId);
+                        sendJsonMsg(transportId, kNsConnection, makeConnectPayload());
                         sendJsonMsg(transportId, kNsMedia, {{"type", "GET_STATUS"}, {"requestId", reqId++}});
                         std::lock_guard<std::mutex> lock(m_mutex);
                         m_status.app_ready = true;
@@ -1039,9 +1290,11 @@ void CastClient::castThreadFunc(CastDevice target) {
                     }
                 } else {
                     transportId.clear();
+                    sessionId.clear();
                     mediaSessionId = -1;
                     if (!launchRequested) {
                         launchRequested = true;
+                        logEvent("CAST TX LAUNCH CC1AD845");
                         sendJsonMsg("receiver-0", kNsReceiver, {
                             {"type", "LAUNCH"},
                             {"appId", kDefaultMediaReceiverAppId},
@@ -1049,9 +1302,19 @@ void CastClient::castThreadFunc(CastDevice target) {
                         });
                     }
                 }
+            } else if (type == "LAUNCH_ERROR" || type == "LOAD_FAILED" || type == "INVALID_REQUEST") {
+                std::string reason = j.value("reason", std::string(""));
+                logEvent("CAST RX ERROR " + type + " reason=" + reason + " raw=" + inMsg.payload_utf8.substr(0, 160));
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_status.buffering = false;
+                m_status.status_message = "Cast " + type + (reason.empty() ? "" : (": " + reason));
+                if (type == "LAUNCH_ERROR") {
+                    launchRequested = false;
+                }
             } else if (inMsg.ns == kNsMedia && type == "MEDIA_STATUS" &&
                        j.contains("status") && j["status"].is_array()) {
                 if (j["status"].empty()) {
+                    logEvent("CAST RX MEDIA_STATUS: empty");
                     std::lock_guard<std::mutex> lock(m_mutex);
                     m_status.playing = false;
                     m_status.paused = false;
@@ -1069,6 +1332,10 @@ void CastClient::castThreadFunc(CastDevice target) {
                         ms["media"]["duration"].is_number()) {
                         dur = ms["media"]["duration"].get<double>();
                     }
+                    char msLog[160];
+                    std::snprintf(msLog, sizeof(msLog), "CAST RX MEDIA_STATUS state=%s idle=%s pos=%.1fs dur=%.1fs",
+                                  pState.c_str(), idleReason.c_str(), curTime, dur);
+                    logEvent(msLog);
 
                     std::lock_guard<std::mutex> lock(m_mutex);
                     m_status.loaded = (pState != "IDLE");
@@ -1088,8 +1355,10 @@ void CastClient::castThreadFunc(CastDevice target) {
                     }
                 }
             } else if (inMsg.ns == kNsConnection && type == "CLOSE") {
+                logEvent("CAST RX CLOSE from " + inMsg.source_id);
                 if (inMsg.source_id == transportId) {
                     transportId.clear();
+                    sessionId.clear();
                     mediaSessionId = -1;
                     launchRequested = false;
                 }
@@ -1099,11 +1368,30 @@ void CastClient::castThreadFunc(CastDevice target) {
         }
     }
 
-    if (!transportId.empty()) {
-        sendJsonMsg(transportId, kNsConnection, {{"type", "CLOSE"}});
+    if (!m_sessionRunning.load()) {
+        if (!transportId.empty()) {
+            sendJsonMsg(transportId, kNsConnection, {{"type", "CLOSE"}});
+        }
+        sendJsonMsg("receiver-0", kNsConnection, {{"type", "CLOSE"}});
     }
-    sendJsonMsg("receiver-0", kNsConnection, {{"type", "CLOSE"}});
     cleanup();
+
+    // If user didn't disconnect intentionally, automatically reconnect to survive brief Wi-Fi drops
+    if (m_sessionRunning.load() && reconnectAttempts < kMaxReconnectAttempts) {
+        ++reconnectAttempts;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_status.connecting = true;
+            m_status.app_ready = false;
+            m_status.status_message = "Reconnecting to " + m_status.device_name + "...";
+        }
+        for (int w = 0; w < 15 && m_sessionRunning.load(); ++w) {
+            usleep(100000);
+        }
+        continue;
+    }
+    break;
+    } // end auto-reconnect loop
 
     std::lock_guard<std::mutex> lock(m_mutex);
     m_status.connected = false;

@@ -6,6 +6,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -132,7 +133,7 @@ bool WebServer::start(uint16_t port) {
         return false;
     }
 
-    if (listen(m_serverFd, 8) < 0) {
+    if (listen(m_serverFd, 16) < 0) {
         close(m_serverFd);
         m_serverFd = -1;
         return false;
@@ -140,7 +141,7 @@ bool WebServer::start(uint16_t port) {
 
     m_running.store(true);
     m_workers.clear();
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 6; ++i) {
         m_workers.emplace_back(&WebServer::workerThreadFunc, this);
     }
     m_thread = std::thread(&WebServer::serverThreadFunc, this);
@@ -227,7 +228,7 @@ void WebServer::serverThreadFunc() {
 
         {
             std::lock_guard<std::mutex> lock(m_queueMutex);
-            if (m_clientQueue.size() < 16) {
+            if (m_clientQueue.size() < 24) {
                 m_clientQueue.push_back(clientFd);
                 clientFd = -1;
             }
@@ -432,6 +433,19 @@ void WebServer::streamAudioFile(int fd, const std::string& filePath,
         return;
     }
 
+    // Tune socket for long-lived Cast MP3 streaming:
+    // Cast speakers (especially older Insignia units with small audio buffers) routinely pause
+    // reading from TCP for 20-90+ seconds while playing buffered audio. Never abort on EAGAIN!
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    int sndBuf = 65536;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, sizeof(sndBuf));
+    struct timeval streamSndTv {};
+    streamSndTv.tv_sec = 2;
+    streamSndTv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &streamSndTv, sizeof(streamSndTv));
+
     std::ostringstream hdr;
     if (isPartial) {
         hdr << "HTTP/1.1 206 Partial Content\r\n"
@@ -449,34 +463,107 @@ void WebServer::streamAudioFile(int fd, const std::string& filePath,
     sendAll(fd, h.data(), h.size());
 
     if (!headOnly) {
+        size_t sl = filePath.find_last_of('/');
+        std::string shortName = (sl != std::string::npos) ? filePath.substr(sl + 1) : filePath;
+        m_cast.logEvent("HTTP STREAM start " + shortName +
+                        " range=" + (rangeHeader.empty() ? "full" : rangeHeader) +
+                        " bytes=" + std::to_string(startByte) + "-" + std::to_string(endByte) +
+                        "/" + std::to_string(totalSize));
         if (startByte > 0) {
             fseeko(fp, static_cast<off_t>(startByte), SEEK_SET);
         }
-        std::vector<char> buf(32768);
+        std::vector<char> buf(16384);
         uint64_t remaining = contentLen;
+        uint64_t totalSent = 0;
+        int stalledMs = 0;
+        std::string endReason = "complete";
+        constexpr int kMaxStallMs = 180000; // Wait up to 3 minutes during pause / full speaker buffer
+#ifdef MSG_NOSIGNAL
+        constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+        constexpr int kSendFlags = 0;
+#endif
         while (remaining > 0 && m_running.load()) {
             size_t toRead = static_cast<size_t>(std::min<uint64_t>(buf.size(), remaining));
             size_t got = fread(buf.data(), 1, toRead, fp);
-            if (got == 0) break;
+            if (got == 0) {
+                endReason = "fread_eof";
+                break;
+            }
 
             size_t sent = 0;
             bool ok = true;
             while (sent < got && m_running.load()) {
-                ssize_t n = send(fd, buf.data() + sent, got - sent, 0);
-                if (n < 0) {
+                fd_set rfds, wfds;
+                FD_ZERO(&rfds);
+                FD_ZERO(&wfds);
+                FD_SET(fd, &rfds);
+                FD_SET(fd, &wfds);
+                struct timeval tv {};
+                tv.tv_sec = 0;
+                tv.tv_usec = 500000; // 500ms poll
+
+                int ready = select(fd + 1, &rfds, &wfds, nullptr, &tv);
+                if (ready < 0) {
                     if (errno == EINTR) continue;
+                    endReason = "select_err=" + std::to_string(errno);
+                    ok = false;
+                    break;
+                }
+                if (ready > 0 && FD_ISSET(fd, &rfds)) {
+                    char peek = 0;
+                    ssize_t pr = recv(fd, &peek, 1, MSG_PEEK);
+                    if (pr == 0) {
+                        endReason = "peer_closed";
+                        ok = false;
+                        break;
+                    }
+                    if (pr < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                        endReason = "peer_err=" + std::to_string(errno);
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ready == 0 || !FD_ISSET(fd, &wfds)) {
+                    stalledMs += 500;
+                    if (stalledMs >= kMaxStallMs) {
+                        endReason = "stalled_180s";
+                        ok = false;
+                        break;
+                    }
+                    continue;
+                }
+
+                ssize_t n = send(fd, buf.data() + sent, got - sent, kSendFlags);
+                if (n < 0) {
+                    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                        stalledMs += 500;
+                        if (stalledMs >= kMaxStallMs) {
+                            endReason = "send_stalled";
+                            ok = false;
+                            break;
+                        }
+                        continue;
+                    }
+                    endReason = "send_err=" + std::to_string(errno);
                     ok = false;
                     break;
                 }
                 if (n == 0) {
+                    endReason = "send_zero";
                     ok = false;
                     break;
                 }
                 sent += static_cast<size_t>(n);
+                totalSent += static_cast<size_t>(n);
+                stalledMs = 0;
             }
             if (!ok) break;
             remaining -= got;
         }
+        m_cast.logEvent("HTTP STREAM end " + shortName +
+                        " sent=" + std::to_string(totalSent) + "/" + std::to_string(contentLen) +
+                        " reason=" + endReason);
     }
 
     fclose(fp);
@@ -962,6 +1049,20 @@ void WebServer::handleClient(int clientFd) {
 
     if (path == "/api/cast/scan" && method == "POST") {
         if (m_cb.scanCastDevices) m_cb.scanCastDevices();
+        sendJson(clientFd, 200, R"({"ok":true})");
+        return;
+    }
+
+    if (path == "/api/cast/log" && method == "GET") {
+        auto lines = m_cast.getDebugLog();
+        std::ostringstream oss;
+        for (const auto& l : lines) oss << l << "\n";
+        sendResponse(clientFd, 200, "OK", "text/plain; charset=utf-8", oss.str());
+        return;
+    }
+
+    if (path == "/api/cast/log" && method == "DELETE") {
+        m_cast.clearDebugLog();
         sendJson(clientFd, 200, R"({"ok":true})");
         return;
     }

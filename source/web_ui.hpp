@@ -381,6 +381,15 @@ inline constexpr const char* kWebUiHtml = R"HTML(<!DOCTYPE html>
         </div>
         <button class="btn sec" onclick="saveCastSpeaker()">+ Save Speaker</button>
       </div>
+      <details style="margin-top:10px;">
+        <summary style="cursor:pointer; font-size:13px; font-weight:700; color:var(--muted);">🔍 Live Cast &amp; Audio Stream Debug Log</summary>
+        <div class="row" style="margin:8px 0;">
+          <button class="btn sec sm" onclick="loadCastLog()">Refresh Log</button>
+          <button class="btn sec sm" onclick="clearCastLog()">Clear Log</button>
+          <small style="color:var(--muted);">Also available at <code>/api/cast/log</code></small>
+        </div>
+        <pre id="cast-debug-log" style="background:#151822; color:#C5E1A5; padding:10px; border-radius:10px; font-size:11px; max-height:240px; overflow:auto; white-space:pre-wrap; margin:0;">Click Refresh Log while casting...</pre>
+      </details>
     </div>
   </section>
 
@@ -1009,6 +1018,21 @@ async function deleteSavedCast(ip) {
   await api('/api/cast/saved/' + encodeURIComponent(ip), { method: 'DELETE' });
   toast('Removed saved speaker');
   loadCastDevices();
+}
+
+async function loadCastLog() {
+  try {
+    const res = await fetch('/api/cast/log');
+    const txt = await res.text();
+    const el = document.getElementById('cast-debug-log');
+    el.textContent = txt.trim() || '(no Cast events logged yet)';
+    el.scrollTop = el.scrollHeight;
+  } catch (e) {}
+}
+
+async function clearCastLog() {
+  await fetch('/api/cast/log', { method: 'DELETE' });
+  loadCastLog();
 }
 
 let wasSyncing = false;
