@@ -28,7 +28,14 @@
 - **Google Home / Nest Speaker Casting (Cast v2 over Local Wi-Fi)**
   - Discovers Google Home, Nest Mini, Nest Audio, Chromecast devices, and **Speaker Groups** via `_googlecast._tcp.local` mDNS, plus manual speaker IP saving as a fallback.
   - Streams MP3s directly from the Switch's SD card over local HTTP (`206 Partial Content` byte-range streaming) over TLS (`mbedtls`) with seamless handoff between Switch speakers and Google Home speakers.
-  - **Screen Dim / Night Mode** + auto-sleep prevention while playing or casting.
+  - **Giant Standby Clock, Live Weather & Wake-Up Alarm**
+    - **1st Stick Click:** Giant near-screen-size 12-hour bedside clock with **today's date**, live **Open-Meteo weather** (enter any Zip Code or city in the Menu or Web Manager, °F or °C), armed alarm indicator, and small Now Playing text.
+    - **2nd Stick Click:** Ultra-dim Night Clock on pure black (`#000000`) with auto-sleep prevention.
+    - **Wake-Up Alarm Clock:** Set alarm time, custom wake-up playlist, alarm volume, and repeat schedule (Once, Every Day, Weekdays, Weekends, or individual days of the week) on the Switch or via the Web Manager.
+- **Switch-to-Switch Wi-Fi Sync (Shared NFC Cards Across Multiple Switches)**
+  - Auto-discovers other Switches running YotoSwitch on the same Wi-Fi (or enter the other Switch's IP manually).
+  - Incrementally copies playlists, MP3s, cover art, and NFC card UID mappings over Wi-Fi in **Smart Merge** mode (keeps each Switch's own playlists, resume timestamps, volume, and custom controls!) or **Exact Mirror** mode.
+  - Because NTAG215 cards use permanent factory 7-byte UIDs, synced cards immediately work on both Switches!
 - **Yoto-Inspired Visual GUI (SDL2)**
   - 1280×720 interface with custom JPG/PNG cover art or 12 glowing pixel-art LED icons + live 16-bar audio equalizer, system clock, **live Switch battery percentage & charging indicator**, and scannable **QR code** for the Web Manager.
   - Rename playlists either in the Web Manager or directly on the Switch using the native on-screen keyboard.
@@ -38,20 +45,21 @@
 
 ---
 
-## Button & Touch Controls (Kid-Friendly Single-Joy-Con Remote)
+## Button & Touch Controls (Kid-Friendly & Customizable)
 
-Either a **Left Joy-Con** or **Right Joy-Con** (held vertically in one hand), Dual Joy-Con, Handheld, or Pro Controller works identically — with clicky face buttons for Volume/Tracks and top triggers for Play/Pause, while all parent/setup options live safely inside the **`+` / `−` Menu**:
+Either a **Left Joy-Con** or **Right Joy-Con** (held vertically in one hand), Dual Joy-Con, Handheld, or Pro Controller works identically. Default kid-friendly mapping (all playback buttons can be customized in **`+` / `−` Menu → Customize Joy-Con Controls**):
 
 | Action | Left Joy-Con | Right Joy-Con |
 |---|---|---|
-| **Play / Pause** *(Confirm in menus)* | **L**, **ZL**, or **Stick Click** | **R**, **ZR**, or **Stick Click** |
+| **Play / Pause** | **L** or **ZL** | **R** or **ZR** |
+| **Standby Clock → Night Dim → Wake** | **Left Stick Click (L3)** *(1st: giant clock · 2nd: dim · 3rd: wake)* | **Right Stick Click (R3)** *(1st: giant clock · 2nd: dim · 3rd: wake)* |
 | **Volume Up / Down** | **D-Pad Up / Down** | **X / B** |
 | **Next / Previous Track** | **D-Pad Right / Left** | **A / Y** |
 | **Rewind / Fast Forward ±15s** *(Hold: scrub)* | **SL** (RW) / **SR** (FF) | **SL** (RW) / **SR** (FF) |
-| **Analog Stick** | Ignored on main screen *(kid-proof!)*; scrolls inside menus | Ignored on main screen *(kid-proof!)*; scrolls inside menus |
-| **Open Unified Menu** *(Playlists, Cast, Pair NFC, Web QR, Dim Screen, Repeat/Shuffle, Exit)* | **−** *(Minus)* | **+** *(Plus)* |
-| **Menu Navigation** | Stick to scroll · **D-Pad Right / L / ZL** select · **D-Pad Down / −** back | Stick to scroll · **A / R / ZR** select · **B / +** back |
-| **Touchscreen** | Tap Play/Pause, Prev/Next, −15s/+15s, Volume dials, Progress Bar (scrub), Clock (Dim Screen), Playlists, Cast, or Menu | — |
+| **Analog Stick Tilt** | Disabled on main screen *(kid-safe; customizable in Menu)*; scrolls inside menus | Disabled on main screen *(kid-safe; customizable in Menu)*; scrolls inside menus |
+| **Open Grouped Menu** *(Music & Audio · NFC & Sharing · Clock & Bedside · System)* | **−** *(Minus)* | **+** *(Plus)* |
+| **Menu Navigation** | Stick to scroll · **D-Pad Right / L / ZL / Click** select · **D-Pad Down / −** back | Stick to scroll · **A / R / ZR / Click** select · **B / +** back |
+| **Touchscreen** | Tap Play/Pause, Prev/Next, −15s/+15s, Volume dials, Progress Bar (scrub), 12-hour Clock (Dim Screen), Playlists, Cast, or Menu | — |
 
 ---
 

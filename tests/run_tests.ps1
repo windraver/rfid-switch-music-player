@@ -15,6 +15,8 @@ docker run --rm --security-opt seccomp=unconfined `
             source/library.cpp \
             source/nfc_reader.cpp \
             source/cast_client.cpp \
+            source/sync_client.cpp \
+            source/weather_client.cpp \
             source/web_server.cpp \
             /tmp/qrcodegen.o \
             -pthread -o /tmp/yotoswitch_tests

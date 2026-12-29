@@ -19,6 +19,8 @@
 #include "library.hpp"
 #include "nfc_reader.hpp"
 #include "qrcodegen.h"
+#include "sync_client.hpp"
+#include "weather_client.hpp"
 #include "web_server.hpp"
 
 using json = nlohmann::json;
@@ -206,6 +208,11 @@ void testLibraryAndPersistence(const std::string& baseDir) {
         lib.setVolume(0.65f);
         lib.setRepeatMode(RepeatMode::Single);
         lib.setShuffle(true);
+        ControlConfig customCtrl;
+        customCtrl.stickClick = ControlAction::PlayPause;
+        customCtrl.triggers = ControlAction::DimScreen;
+        customCtrl.stickTilt = StickPlaybackMode::Tracks;
+        lib.setControlConfig(customCtrl);
         EXPECT(lib.bindCard("04a1b2c3d4e5f6", id1, "Green Dino Card"), "Bind NFC card");
     }
 
@@ -225,6 +232,10 @@ void testLibraryAndPersistence(const std::string& baseDir) {
         auto settings = lib2.getSettings();
         EXPECT(settings.volume > 0.64f && settings.volume < 0.66f, "Volume persisted");
         EXPECT(settings.repeat_mode == RepeatMode::Single && settings.shuffle, "Repeat & shuffle persisted");
+        EXPECT(settings.controls.stickClick == ControlAction::PlayPause &&
+               settings.controls.triggers == ControlAction::DimScreen &&
+               settings.controls.stickTilt == StickPlaybackMode::Tracks,
+               "Custom Joy-Con control bindings persisted across restart");
 
         // Deleting playlist cascades and unlinks cards pointing to it
         EXPECT(lib2.deletePlaylist("dino-adventures"), "Delete playlist succeeds");
@@ -427,6 +438,7 @@ void testWebServerEndToEnd(const std::string& baseDir) {
     lib.init();
     NfcReader nfc;
     CastClient cast;
+    SyncClient sync;
 
     bool pairCalled = false;
     std::string deletedHookPath;
@@ -449,7 +461,7 @@ void testWebServerEndToEnd(const std::string& baseDir) {
     cb.beforeDeletePath = [&](const std::string& p) { deletedHookPath = p; };
 
     const uint16_t port = 18089;
-    WebServer srv(lib, nfc, cast, std::move(cb));
+    WebServer srv(lib, nfc, cast, sync, std::move(cb));
     EXPECT(srv.start(port), "Embedded WebServer starts on localhost:18089");
     std::this_thread::sleep_for(std::chrono::milliseconds(80));
 
@@ -573,6 +585,184 @@ void testWebServerEndToEnd(const std::string& baseDir) {
     srv.stop();
 }
 
+void testSwitchToSwitchSync(const std::string& rootDir) {
+    // Switch 1 (Source)
+    Library srcLib(rootDir + "/switch1");
+    srcLib.init();
+    std::string plId = srcLib.createPlaylist("Bedtime Stories", "#AB47BC", "moon");
+    std::vector<uint8_t> mp3A(24576, 0x5A);
+    mp3A[0] = 'I'; mp3A[1] = 'D'; mp3A[2] = '3';
+    std::vector<uint8_t> mp3B(18432, 0x3C);
+    mp3B[0] = 'I'; mp3B[1] = 'D'; mp3B[2] = '3';
+    std::vector<uint8_t> covBytes = {0xFF, 0xD8, 0xFF, 0xE0, 'C', 'O', 'V', 'E', 'R', 0xFF, 0xD9};
+    writeFileBytes(srcLib.getPlaylistDir(plId) + "/01_moon.mp3", mp3A);
+    writeFileBytes(srcLib.getPlaylistDir(plId) + "/02_stars.mp3", mp3B);
+    writeFileBytes(srcLib.getPlaylistDir(plId) + "/cover.jpg", covBytes);
+    srcLib.addTrackFile(plId, "01_moon.mp3");
+    srcLib.addTrackFile(plId, "02_stars.mp3");
+    srcLib.setPlaylistCover(plId, "cover.jpg");
+    srcLib.bindCard("04:11:22:33:44:55:66", plId, "Moon Card");
+
+    NfcReader srcNfc;
+    CastClient srcCast;
+    SyncClient srcSync;
+    const uint16_t srcPort = 18090;
+    WebServer srcSrv(srcLib, srcNfc, srcCast, srcSync, WebServerCallbacks{});
+    EXPECT(srcSrv.start(srcPort), "Source Switch WebServer started for sync test");
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+
+    // Switch 2 (Target) with its own personal playlist & settings
+    Library dstLib(rootDir + "/switch2");
+    dstLib.init();
+    std::string ownId = dstLib.createPlaylist("Kid Two Own List", "#66BB6A", "dino");
+    dstLib.setVolume(0.45f);
+    ControlConfig customCtrl;
+    customCtrl.stickClick = ControlAction::PlayPause;
+    dstLib.setControlConfig(customCtrl);
+
+    SyncClient dstSync;
+    auto waitSync = [&]() {
+        for (int i = 0; i < 100; ++i) {
+            if (!dstSync.getProgress().syncing) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        }
+        return dstSync.getProgress();
+    };
+
+    // 1. Smart Merge Sync
+    EXPECT(dstSync.startSync("127.0.0.1", srcPort, SyncMode::Merge, dstLib), "Merge sync starts");
+    auto p1 = waitSync();
+    EXPECT(p1.succeeded && !p1.failed, "Merge sync succeeds");
+    EXPECT(p1.tracks_downloaded == 2 && p1.tracks_skipped == 0 && p1.covers_downloaded == 1 && p1.cards_synced == 1,
+           "Merge sync downloaded 2 MP3s, 1 cover, and 1 NFC card");
+
+    auto dstPl = dstLib.getPlaylistById(plId);
+    EXPECT(dstPl.has_value() && dstPl->tracks.size() == 2 && dstPl->cover_file == "cover.jpg",
+           "Target Switch received synced playlist, tracks & cover");
+    std::ifstream fA(dstLib.getPlaylistDir(plId) + "/01_moon.mp3", std::ios::binary);
+    std::vector<uint8_t> gotA((std::istreambuf_iterator<char>(fA)), std::istreambuf_iterator<char>());
+    EXPECT(gotA == mp3A, "Synced MP3 bytes match source byte-for-byte");
+
+    auto dstCard = dstLib.findCardByUid("04:11:22:33:44:55:66");
+    EXPECT(dstCard.has_value() && dstCard->playlist_id == plId && dstCard->label == "Moon Card",
+           "Shared NFC card UID works identically on Switch 2");
+
+    EXPECT(dstLib.getPlaylistById(ownId).has_value(), "Merge mode preserved Switch 2 personal playlist");
+    EXPECT(dstLib.getSettings().volume > 0.44f && dstLib.getSettings().volume < 0.46f &&
+           dstLib.getSettings().controls.stickClick == ControlAction::PlayPause,
+           "Sync preserved Switch 2 personal volume & custom controls");
+
+    // 2. Incremental Re-Sync skips already downloaded MP3s
+    EXPECT(dstSync.startSync("127.0.0.1", srcPort, SyncMode::Merge, dstLib), "Second incremental sync starts");
+    auto p2 = waitSync();
+    EXPECT(p2.succeeded && p2.tracks_downloaded == 0 && p2.tracks_skipped == 2,
+           "Incremental re-sync skips unchanged MP3s");
+
+    // 3. Exact Mirror Sync removes Switch 2's extra playlist
+    EXPECT(dstSync.startSync("127.0.0.1", srcPort, SyncMode::Mirror, dstLib), "Mirror sync starts");
+    auto p3 = waitSync();
+    EXPECT(p3.succeeded && !dstLib.getPlaylistById(ownId).has_value() && dstLib.getPlaylistById(plId).has_value(),
+           "Mirror sync matches source Switch playlists exactly");
+
+    dstSync.shutdown();
+    srcSrv.stop();
+}
+
+void testAlarmAndWeather(const std::string& dir) {
+    // 1. Alarm time & schedule formatting + trigger matching
+    EXPECT(formatAlarmTime12h(0, 5) == "12:05 AM", "Midnight formats as 12:05 AM");
+    EXPECT(formatAlarmTime12h(7, 0) == "7:00 AM", "Morning formats as 7:00 AM");
+    EXPECT(formatAlarmTime12h(12, 30) == "12:30 PM", "Noon formats as 12:30 PM");
+    EXPECT(formatAlarmTime12h(19, 45) == "7:45 PM", "Evening formats as 7:45 PM");
+
+    AlarmConfig alm;
+    alm.enabled = true;
+    alm.hour24 = 7;
+    alm.minute = 15;
+    alm.repeat = true;
+    alm.days_mask = 0x3E; // Mon-Fri
+    alm.volume = 0.65f;
+    EXPECT(formatAlarmSchedule(alm) == "Weekdays", "0x3E formats as Weekdays");
+    EXPECT(shouldAlarmTrigger(alm, 1, 7, 15), "Weekday alarm triggers on Monday 7:15");
+    EXPECT(!shouldAlarmTrigger(alm, 0, 7, 15), "Weekday alarm does NOT trigger on Sunday");
+    EXPECT(!shouldAlarmTrigger(alm, 1, 7, 16), "Alarm does NOT trigger on wrong minute");
+
+    alm.days_mask = (1u << 1) | (1u << 3) | (1u << 5); // Mon, Wed, Fri
+    EXPECT(formatAlarmSchedule(alm) == "Mon, Wed, Fri", "Custom days format accurately");
+    EXPECT(shouldAlarmTrigger(alm, 3, 7, 15) && !shouldAlarmTrigger(alm, 2, 7, 15),
+           "Custom days trigger strictly on selected days");
+
+    alm.repeat = false;
+    EXPECT(formatAlarmSchedule(alm) == "Once", "Non-repeating alarm formats as Once");
+    EXPECT(shouldAlarmTrigger(alm, 0, 7, 15), "One-shot alarm triggers regardless of weekday mask");
+
+    // 2. Open-Meteo Geocode, Forecast, Chunked Decoding & WMO codes
+    double lat = 0.0, lon = 0.0;
+    std::string locName;
+    std::string sampleGeo = R"({"results":[{"name":"Beverly Hills","admin1":"California","country_code":"US","latitude":34.07362,"longitude":-118.40036}]})";
+    EXPECT(WeatherClient::parseGeocodeJson(sampleGeo, lat, lon, locName) &&
+           locName == "Beverly Hills, California" && lat > 34.0 && lon < -118.0,
+           "Open-Meteo geocoding JSON parses zip/city coordinates");
+
+    std::string sampleFc = R"({"current":{"temperature_2m":64.2,"weather_code":2,"is_day":1},"daily":{"temperature_2m_max":[71.7],"temperature_2m_min":[50.2]}})";
+    WeatherStatus ws;
+    EXPECT(WeatherClient::parseForecastJson(sampleFc, false, ws) &&
+           ws.valid && ws.temp > 64.0 && ws.temp_high > 71.0 && ws.temp_low > 50.0 &&
+           ws.condition_text == "Partly Cloudy",
+           "Open-Meteo forecast JSON parses temp, high/low, and WMO condition");
+
+    std::string chunked = "5\r\nHello\r\n7\r\n, World\r\n0\r\n\r\n";
+    EXPECT(WeatherClient::decodeChunkedBody(chunked) == "Hello, World", "HTTP chunked transfer decoder works");
+    EXPECT(std::string(WeatherClient::weatherCodeDescription(0, false)) == "Clear Sky", "WMO night clear sky description");
+
+    // 3. Persistence & WebServer /api/alarm + /api/weather endpoints
+    Library lib(dir);
+    lib.init();
+    NfcReader nfc;
+    CastClient cast;
+    SyncClient sync;
+    WebServerCallbacks cb;
+    bool alarmCallbackFired = false;
+    bool weatherCallbackFired = false;
+    cb.setAlarmConfig = [&](const AlarmConfig&) { alarmCallbackFired = true; };
+    cb.setWeatherConfig = [&](const WeatherConfig&) { weatherCallbackFired = true; };
+    cb.getWeatherStatus = [&]() { return ws; };
+
+    WebServer srv(lib, nfc, cast, sync, cb);
+    uint16_t port = 18086;
+    EXPECT(srv.start(port), "Alarm/Weather test WebServer starts");
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    auto r1 = httpRequest(port, "POST", "/api/alarm",
+                          R"({"enabled":true,"hour24":6,"minute":45,"repeat":true,"days_mask":62,"volume":0.8,"playlist_id":"morning"})");
+    EXPECT(r1.status == 200 && alarmCallbackFired, "POST /api/alarm persists and triggers callback");
+
+    auto r2 = httpRequest(port, "GET", "/api/alarm");
+    auto j2 = json::parse(r2.body);
+    EXPECT(r2.status == 200 && j2["enabled"] == true && j2["time_12h"] == "6:45 AM" && j2["schedule_text"] == "Weekdays",
+           "GET /api/alarm returns formatted 12h time and schedule");
+
+    auto r3 = httpRequest(port, "POST", "/api/weather", R"({"zip_code":"90210","use_celsius":true})");
+    EXPECT(r3.status == 200 && weatherCallbackFired, "POST /api/weather persists zip code and triggers refresh");
+
+    auto r4 = httpRequest(port, "GET", "/api/weather");
+    auto j4 = json::parse(r4.body);
+    EXPECT(r4.status == 200 && j4["zip_code"] == "90210" && j4["use_celsius"] == true && j4["condition_text"] == "Partly Cloudy",
+           "GET /api/weather returns zip config + live forecast");
+
+    srv.stop();
+
+    // Reload Library from disk to verify config.json roundtrip
+    Library lib2(dir);
+    lib2.init();
+    auto s2 = lib2.getSettings();
+    EXPECT(s2.alarm.enabled && s2.alarm.hour24 == 6 && s2.alarm.minute == 45 &&
+           s2.alarm.days_mask == 62 && s2.alarm.playlist_id == "morning",
+           "AlarmConfig persists across Library reload");
+    EXPECT(s2.weather.zip_code == "90210" && s2.weather.use_celsius == true,
+           "WeatherConfig persists across Library reload");
+}
+
 } // namespace
 
 int main() {
@@ -586,6 +776,8 @@ int main() {
     testQrGeneration();
     testCastProtocolAndMdns();
     testWebServerEndToEnd(root + "/web");
+    testSwitchToSwitchSync(root + "/sync");
+    testAlarmAndWeather(root + "/alarm_weather");
 
     std::system(("rm -rf " + root).c_str());
 

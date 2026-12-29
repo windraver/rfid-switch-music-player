@@ -51,6 +51,9 @@ bool App::init() {
     AppSettings settings = m_library.getSettings();
     m_state.repeat_mode = settings.repeat_mode;
     m_state.shuffle = settings.shuffle;
+    m_state.controls = settings.controls;
+    m_state.weather_config = settings.weather;
+    m_state.alarm = settings.alarm;
 
     if (!m_audio.init()) {
         return false;
@@ -168,7 +171,31 @@ bool App::init() {
         postAction([this]() { disconnectCastDevice(); });
     };
     cb.toggleScreenDim = [this]() {
-        postAction([this]() { setScreenDimmed(!m_state.screen_dimmed); });
+        postAction([this]() { cycleScreenMode(); });
+    };
+    cb.scanSyncPeers = [this]() {
+        postAction([this]() { scanSyncPeers(); });
+    };
+    cb.startSyncFromPeer = [this](const std::string& ip, uint16_t port, SyncMode mode) {
+        postAction([this, ip, port, mode]() { startSyncFromPeer(ip, port, mode); });
+    };
+    cb.cancelSync = [this]() {
+        postAction([this]() { m_sync.cancelSync(); });
+    };
+    cb.setAlarmConfig = [this](const AlarmConfig& cfg) {
+        postAction([this, cfg]() { applyAlarmConfig(cfg); });
+    };
+    cb.testAlarm = [this]() {
+        postAction([this]() { triggerAlarmNow(false); });
+    };
+    cb.setWeatherConfig = [this](const WeatherConfig& cfg) {
+        postAction([this, cfg]() { applyWeatherConfig(cfg, true); });
+    };
+    cb.refreshWeather = [this]() {
+        postAction([this]() { m_weather.refreshNow(); });
+    };
+    cb.getWeatherStatus = [this]() {
+        return m_weather.getStatus();
     };
     cb.beforeDeletePath = [this](const std::string& pathPrefix) {
         // Synchronously close the currently open MP3 if it is being deleted
@@ -186,8 +213,17 @@ bool App::init() {
         });
     };
 
-    m_server = std::make_unique<WebServer>(m_library, m_nfc, m_cast, std::move(cb));
+    m_server = std::make_unique<WebServer>(m_library, m_nfc, m_cast, m_sync, std::move(cb));
     m_server->start(8080);
+    m_sync.startDiscoveryResponder(8080, &m_library);
+    m_weather.start(settings.weather, [this](const WeatherConfig& resolved) {
+        m_library.setWeatherConfig(resolved);
+        postAction([this, resolved]() {
+            if (m_state.weather_config.zip_code == resolved.zip_code) {
+                m_state.weather_config = resolved;
+            }
+        });
+    });
 
     // Load initial playlists into UI state
     m_state.playlists = m_library.getPlaylists();
@@ -214,7 +250,7 @@ bool App::init() {
 }
 
 void App::shutdown() {
-    setScreenDimmed(false);
+    setScreenMode(ScreenMode::Normal);
     if (m_mediaPlaybackAwake) {
         appletSetMediaPlaybackState(false);
         m_mediaPlaybackAwake = false;
@@ -224,6 +260,8 @@ void App::shutdown() {
         m_volumeDirty = false;
     }
     saveCurrentResumeState();
+    m_weather.shutdown();
+    m_sync.shutdown();
     m_cast.disconnect();
     if (m_server) {
         m_server->stop();
@@ -539,8 +577,71 @@ void App::disconnectCastDevice() {
     }
 }
 
-void App::setScreenDimmed(bool dimmed) {
-    m_state.screen_dimmed = dimmed;
+void App::setScreenMode(ScreenMode mode) {
+    m_state.screen_mode = mode;
+}
+
+void App::cycleScreenMode() {
+    if (m_state.screen_mode == ScreenMode::Normal) {
+        setScreenMode(ScreenMode::Clock);
+    } else if (m_state.screen_mode == ScreenMode::Clock) {
+        setScreenMode(ScreenMode::Dimmed);
+    } else {
+        setScreenMode(ScreenMode::Normal);
+    }
+}
+
+void App::scanSyncPeers() {
+    std::string selfIp = m_server ? m_server->getIpAddress() : "";
+    std::string savedIp = m_library.getSettings().last_sync_ip;
+    m_sync.startPeerScan(selfIp, savedIp);
+}
+
+void App::startSyncFromPeer(const std::string& ip, uint16_t port, SyncMode mode) {
+    auto beforeDel = [this](const std::string& pathPrefix) {
+        AudioStatus st = m_audio.getStatus();
+        if (!st.current_path.empty() && st.current_path.rfind(pathPrefix, 0) == 0) {
+            m_audio.stop();
+        }
+    };
+    auto onDone = [this]() {
+        postAction([this]() {
+            m_ui.invalidateCoverCache();
+            m_state.playlists = m_library.getPlaylists();
+            m_state.cards = m_library.getCards();
+            SyncProgress sp = m_sync.getProgress();
+            if (sp.succeeded) {
+                m_audio.playChime(ChimeType::CardPaired);
+                showToast(sp.status_message, 4500);
+            }
+        });
+    };
+    if (m_sync.startSync(ip, port, mode, m_library, std::move(beforeDel), std::move(onDone))) {
+        showToast("Syncing from " + ip + "...", 2400);
+    } else {
+        showToast("A sync is already in progress!");
+    }
+}
+
+void App::enterSyncIpWithKeyboard() {
+    SwkbdConfig kbd;
+    if (R_FAILED(swkbdCreate(&kbd, 0))) {
+        showToast("Keyboard unavailable — enter IP via Web Manager Sync tab!");
+        return;
+    }
+    swkbdConfigMakePresetDefault(&kbd);
+    swkbdConfigSetHeaderText(&kbd, "Enter Source Switch IP (e.g. 192.168.1.42)");
+    std::string initIp = m_library.getSettings().last_sync_ip;
+    if (!initIp.empty()) swkbdConfigSetInitialText(&kbd, initIp.c_str());
+    swkbdConfigSetStringLenMax(&kbd, 32);
+
+    char outIp[64] = {};
+    Result rc = swkbdShow(&kbd, outIp, sizeof(outIp));
+    swkbdClose(&kbd);
+
+    if (R_SUCCEEDED(rc) && outIp[0] != '\0') {
+        startSyncFromPeer(outIp, 8080, m_state.sync_selected_mode);
+    }
 }
 
 void App::activateMainMenuItem(int index) {
@@ -562,7 +663,13 @@ void App::activateMainMenuItem(int index) {
             m_state.cast_cursor = 0;
             m_state.modal = UiModal::CastDevices;
             break;
-        case 2: // Pair NFC Card
+        case 2: // Repeat Mode (stay in menu so user sees updated badge)
+            cycleRepeatMode();
+            break;
+        case 3: // Shuffle Playback (stay in menu)
+            toggleShuffle();
+            break;
+        case 4: // Pair NFC Card
             if (!m_state.active_playlist_id.empty()) {
                 startPairing(m_state.active_playlist_id);
             } else if (!m_state.playlists.empty()) {
@@ -572,22 +679,369 @@ void App::activateMainMenuItem(int index) {
                 showToast("Create a playlist first via the Web Manager!");
             }
             break;
-        case 3: // Web Upload & QR Code
+        case 5: // Sync From Another Switch
+            scanSyncPeers();
+            m_state.sync_cursor = 0;
+            m_state.modal = UiModal::SyncSwitch;
+            break;
+        case 6: // Web Upload & QR Code
             m_state.modal = UiModal::ServerQr;
             break;
-        case 4: // Dim Screen / Night Mode
+        case 7: // Standby Clock / Dim Mode
             m_state.modal = UiModal::None;
-            setScreenDimmed(true);
+            setScreenMode(ScreenMode::Clock);
             break;
-        case 5: // Repeat Mode (stay in menu so user sees updated badge)
-            cycleRepeatMode();
+        case 8: // Alarm Clock
+            m_state.playlists = m_library.getPlaylists();
+            m_state.alarm_cursor = 0;
+            m_state.modal = UiModal::AlarmSettings;
             break;
-        case 6: // Shuffle Playback (stay in menu)
-            toggleShuffle();
+        case 9: // Weather & Zip Code
+            m_state.weather_cursor = 0;
+            m_state.modal = UiModal::WeatherSettings;
             break;
-        case 7: // Exit YotoSwitch
+        case 10: // Customize Joy-Con Controls
+            m_state.control_settings_cursor = 0;
+            m_state.modal = UiModal::ControlSettings;
+            break;
+        case 11: // Exit YotoSwitch
             m_shouldExit = true;
             break;
+        default:
+            break;
+    }
+}
+
+void App::applyAlarmConfig(const AlarmConfig& cfg) {
+    m_state.alarm = cfg;
+    m_state.alarm.hour24 = std::clamp(m_state.alarm.hour24, 0, 23);
+    m_state.alarm.minute = std::clamp(m_state.alarm.minute, 0, 59);
+    m_state.alarm.days_mask &= 0x7F;
+    m_state.alarm.volume = std::clamp(m_state.alarm.volume, 0.10f, 1.0f);
+    m_library.setAlarmConfig(m_state.alarm);
+}
+
+void App::adjustAlarmSetting(int rowIndex, int delta) {
+    if (delta == 0) return;
+    switch (rowIndex) {
+        case 0: // Enabled toggle
+            m_state.alarm.enabled = !m_state.alarm.enabled;
+            break;
+        case 1: // Hour (0..23)
+            m_state.alarm.hour24 = (m_state.alarm.hour24 + delta + 24) % 24;
+            break;
+        case 2: // Minute (0..59)
+            m_state.alarm.minute = (m_state.alarm.minute + delta + 60) % 60;
+            break;
+        case 3: { // Repeat schedule presets: Once -> Every Day -> Weekdays -> Weekends -> Once
+            if (!m_state.alarm.repeat) {
+                m_state.alarm.repeat = true;
+                m_state.alarm.days_mask = (delta > 0) ? 0x7F : 0x41;
+            } else if (m_state.alarm.days_mask == 0x7F) {
+                if (delta > 0) {
+                    m_state.alarm.days_mask = 0x3E; // Weekdays
+                } else {
+                    m_state.alarm.repeat = false;   // Once
+                }
+            } else if (m_state.alarm.days_mask == 0x3E) {
+                m_state.alarm.days_mask = (delta > 0) ? 0x41 : 0x7F;
+            } else if (m_state.alarm.days_mask == 0x41) {
+                if (delta > 0) {
+                    m_state.alarm.repeat = false;   // Once
+                } else {
+                    m_state.alarm.days_mask = 0x3E; // Weekdays
+                }
+            } else {
+                // Custom mask -> jump to Every Day or Once
+                if (delta > 0) {
+                    m_state.alarm.days_mask = 0x7F;
+                } else {
+                    m_state.alarm.repeat = false;
+                }
+            }
+            break;
+        }
+        case 4: // Individual day toggle via active cursor
+            toggleAlarmDay(m_state.alarm_day_cursor);
+            return;
+        case 5: { // Wake-up playlist
+            m_state.playlists = m_library.getPlaylists();
+            int n = static_cast<int>(m_state.playlists.size());
+            if (n > 0) {
+                int cur = -1;
+                for (int i = 0; i < n; ++i) {
+                    if (m_state.playlists[i].id == m_state.alarm.playlist_id) {
+                        cur = i;
+                        break;
+                    }
+                }
+                int totalChoices = n + 1; // index 0 = "(Current / First)", 1..n = playlists
+                int choiceIdx = (cur + 1 + delta + totalChoices) % totalChoices;
+                m_state.alarm.playlist_id = (choiceIdx == 0) ? "" : m_state.playlists[choiceIdx - 1].id;
+            }
+            break;
+        }
+        case 6: // Alarm volume (10% .. 100% in 5% steps)
+            m_state.alarm.volume = std::clamp(
+                std::round((m_state.alarm.volume + delta * 0.05f) * 20.0f) / 20.0f,
+                0.10f, 1.0f);
+            break;
+        case 7: // Test Alarm Now
+            triggerAlarmNow(false);
+            return;
+        default:
+            return;
+    }
+    m_library.setAlarmConfig(m_state.alarm);
+}
+
+void App::toggleAlarmDay(int dayIndex) {
+    if (dayIndex < 0 || dayIndex > 6) return;
+    if (!m_state.alarm.repeat) {
+        m_state.alarm.repeat = true;
+        m_state.alarm.days_mask = static_cast<uint8_t>(1u << dayIndex);
+    } else {
+        m_state.alarm.days_mask ^= static_cast<uint8_t>(1u << dayIndex);
+        if (m_state.alarm.days_mask == 0) {
+            m_state.alarm.repeat = false;
+        }
+    }
+    m_library.setAlarmConfig(m_state.alarm);
+}
+
+void App::triggerAlarmNow(bool fromSchedule) {
+    m_state.playlists = m_library.getPlaylists();
+    std::string targetId = m_state.alarm.playlist_id;
+    if (targetId.empty() || !m_library.getPlaylistById(targetId)) {
+        targetId = m_state.active_playlist_id;
+    }
+    if (targetId.empty() || !m_library.getPlaylistById(targetId)) {
+        for (const auto& pl : m_state.playlists) {
+            if (!pl.tracks.empty()) {
+                targetId = pl.id;
+                break;
+            }
+        }
+        if (targetId.empty() && !m_state.playlists.empty()) {
+            targetId = m_state.playlists[0].id;
+        }
+    }
+
+    float vol = std::clamp(m_state.alarm.volume, 0.10f, 1.0f);
+    if (m_cast.isActive()) {
+        m_cast.setVolume(vol);
+    } else {
+        m_audio.setVolume(vol);
+        m_library.setVolume(vol);
+    }
+
+    setScreenMode(ScreenMode::Normal);
+    m_state.modal = UiModal::None;
+    m_audio.playChime(ChimeType::CardPaired);
+
+    if (!targetId.empty()) {
+        playPlaylist(targetId, false);
+        auto plOpt = m_library.getPlaylistById(targetId);
+        std::string title = plOpt ? plOpt->name : targetId;
+        showToast("Alarm! Playing \"" + title + "\" at " +
+                  std::to_string(static_cast<int>(std::round(vol * 100.0f))) + "%", 5000);
+    } else {
+        showToast("Alarm triggered! Add MP3s to a playlist to wake up to music.", 4500);
+    }
+
+    if (fromSchedule && !m_state.alarm.repeat) {
+        m_state.alarm.enabled = false;
+        m_library.setAlarmConfig(m_state.alarm);
+    }
+}
+
+void App::checkAlarmTrigger() {
+    if (!m_state.alarm.enabled) return;
+    uint32_t nowTicks = SDL_GetTicks();
+    if (nowTicks - m_lastAlarmCheckTick < 1000) return;
+    m_lastAlarmCheckTick = nowTicks;
+
+    time_t now = time(nullptr);
+    struct tm lt {};
+    localtime_r(&now, &lt);
+
+    if (shouldAlarmTrigger(m_state.alarm, lt.tm_wday, lt.tm_hour, lt.tm_min)) {
+        int64_t key = static_cast<int64_t>(lt.tm_year) * 10000000LL +
+                      static_cast<int64_t>(lt.tm_yday) * 10000LL +
+                      static_cast<int64_t>(lt.tm_hour) * 60LL +
+                      static_cast<int64_t>(lt.tm_min);
+        if (key != m_lastAlarmTriggerKey) {
+            m_lastAlarmTriggerKey = key;
+            triggerAlarmNow(true);
+        }
+    }
+}
+
+void App::applyWeatherConfig(const WeatherConfig& cfg, bool forceRefresh) {
+    bool zipChanged = (cfg.zip_code != m_state.weather_config.zip_code);
+    m_state.weather_config = cfg;
+    if (zipChanged) {
+        m_state.weather_config.has_coords = false;
+        m_state.weather_config.location_name.clear();
+    }
+    m_library.setWeatherConfig(m_state.weather_config);
+    m_weather.updateConfig(m_state.weather_config, forceRefresh);
+}
+
+void App::enterWeatherZipWithKeyboard() {
+    SwkbdConfig kbd;
+    if (R_FAILED(swkbdCreate(&kbd, 0))) {
+        showToast("Keyboard unavailable — set Zip Code in Web Manager!");
+        return;
+    }
+    swkbdConfigMakePresetDefault(&kbd);
+    swkbdConfigSetHeaderText(&kbd, "Enter Zip Code or City (e.g. 90210 or Seattle)");
+    if (!m_state.weather_config.zip_code.empty()) {
+        swkbdConfigSetInitialText(&kbd, m_state.weather_config.zip_code.c_str());
+    }
+    swkbdConfigSetStringLenMax(&kbd, 40);
+
+    char outZip[64] = {};
+    Result rc = swkbdShow(&kbd, outZip, sizeof(outZip));
+    swkbdClose(&kbd);
+
+    if (R_SUCCEEDED(rc)) {
+        WeatherConfig next = m_state.weather_config;
+        next.zip_code = outZip;
+        applyWeatherConfig(next, true);
+        if (!next.zip_code.empty()) {
+            showToast("Fetching weather for " + next.zip_code + "...", 2600);
+        } else {
+            showToast("Cleared weather location", 2000);
+        }
+    }
+}
+
+void App::activateWeatherRow(int rowIndex) {
+    switch (rowIndex) {
+        case 0: // Zip Code / City
+            enterWeatherZipWithKeyboard();
+            break;
+        case 1: { // Toggle °F / °C
+            WeatherConfig next = m_state.weather_config;
+            next.use_celsius = !next.use_celsius;
+            applyWeatherConfig(next, true);
+            showToast(next.use_celsius ? "Weather units: Celsius (°C)" : "Weather units: Fahrenheit (°F)", 2000);
+            break;
+        }
+        case 2: // Refresh now
+            if (m_state.weather_config.zip_code.empty()) {
+                enterWeatherZipWithKeyboard();
+            } else {
+                m_weather.refreshNow();
+                showToast("Refreshing weather from Open-Meteo...", 2200);
+            }
+            break;
+        case 3: { // Clear zip
+            WeatherConfig empty;
+            empty.use_celsius = m_state.weather_config.use_celsius;
+            applyWeatherConfig(empty, false);
+            showToast("Weather cleared from Standby Clock", 2200);
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+void App::cycleControlSetting(int rowIndex, int delta) {
+    auto stepAction = [&](ControlAction& act) {
+        int n = static_cast<int>(ControlAction::Count);
+        int cur = static_cast<int>(act);
+        act = static_cast<ControlAction>((cur + delta + n) % n);
+    };
+
+    switch (rowIndex) {
+        case 0: stepAction(m_state.controls.triggers);   break;
+        case 1: stepAction(m_state.controls.stickClick); break;
+        case 2: stepAction(m_state.controls.faceUp);     break;
+        case 3: stepAction(m_state.controls.faceDown);   break;
+        case 4: stepAction(m_state.controls.faceRight);  break;
+        case 5: stepAction(m_state.controls.faceLeft);   break;
+        case 6: stepAction(m_state.controls.railSL);     break;
+        case 7: stepAction(m_state.controls.railSR);     break;
+        case 8: {
+            int n = static_cast<int>(StickPlaybackMode::Count);
+            int cur = static_cast<int>(m_state.controls.stickTilt);
+            m_state.controls.stickTilt = static_cast<StickPlaybackMode>((cur + delta + n) % n);
+            break;
+        }
+        case 9:
+            m_state.controls = ControlConfig{};
+            showToast("Controls reset to kid-friendly defaults", 2400);
+            break;
+        default:
+            return;
+    }
+    m_library.setControlConfig(m_state.controls);
+}
+
+void App::executeControlAction(ControlAction action) {
+    switch (action) {
+        case ControlAction::PlayPause:
+            if (m_cast.isActive()) {
+                if (!m_cast.getStatus().loaded && !m_state.active_playlist_id.empty()) {
+                    playPlaylist(m_state.active_playlist_id, true);
+                } else {
+                    m_cast.togglePlayPause();
+                    saveCurrentResumeState();
+                }
+            } else if (!m_audio.getStatus().loaded && !m_state.active_playlist_id.empty()) {
+                playPlaylist(m_state.active_playlist_id, true);
+            } else {
+                m_audio.togglePlayPause();
+                if (!m_audio.getStatus().playing) saveCurrentResumeState();
+            }
+            break;
+        case ControlAction::NextTrack:
+            nextTrack(false);
+            break;
+        case ControlAction::PrevTrack:
+            prevTrack();
+            break;
+        case ControlAction::VolumeUp:
+            adjustVolume(0.05f);
+            break;
+        case ControlAction::VolumeDown:
+            adjustVolume(-0.05f);
+            break;
+        case ControlAction::FastForward:
+            if (m_cast.isActive()) m_cast.seekRelative(15.0);
+            else m_audio.seekRelative(15.0);
+            showToast("Fast Forward +15s", 1200);
+            break;
+        case ControlAction::Rewind:
+            if (m_cast.isActive()) m_cast.seekRelative(-15.0);
+            else m_audio.seekRelative(-15.0);
+            showToast("Rewind -15s", 1200);
+            break;
+        case ControlAction::DimScreen:
+            cycleScreenMode();
+            break;
+        case ControlAction::ToggleRepeat:
+            cycleRepeatMode();
+            break;
+        case ControlAction::ToggleShuffle:
+            toggleShuffle();
+            break;
+        case ControlAction::OpenPlaylists:
+            activateMainMenuItem(0);
+            break;
+        case ControlAction::OpenCast:
+            activateMainMenuItem(1);
+            break;
+        case ControlAction::OpenPairNfc:
+            activateMainMenuItem(4);
+            break;
+        case ControlAction::OpenServerQr:
+            activateMainMenuItem(6);
+            break;
+        case ControlAction::None:
         default:
             break;
     }
@@ -607,8 +1061,10 @@ void App::processPendingActions() {
 void App::processNfcEvents() {
     NfcTapEvent ev;
     while (m_nfc.pollTapEvent(ev)) {
-        if (m_state.screen_dimmed) {
-            setScreenDimmed(false);
+        if (m_state.pairing_active && m_state.screen_mode != ScreenMode::Normal) {
+            setScreenMode(ScreenMode::Normal);
+        } else if (m_state.screen_mode == ScreenMode::Dimmed) {
+            setScreenMode(ScreenMode::Clock);
         }
         // Case 1: Pairing mode active -> assign this NTAG215 card to target playlist!
         if (m_state.pairing_active && !m_state.pairing_playlist_id.empty()) {
@@ -678,22 +1134,22 @@ void App::processInput(PadState& pad) {
     u64 kUp   = padGetButtonsUp(&pad);
     uint32_t now = SDL_GetTicks();
 
-    // Kid-friendly symmetrical Left & Right single-Joy-Con remote control masks (vertical hold)
-    constexpr u64 kBtnPlayPause  = HidNpadButton_L | HidNpadButton_ZL | HidNpadButton_R | HidNpadButton_ZR |
-                                   HidNpadButton_StickL | HidNpadButton_StickR;
-    constexpr u64 kBtnVolUp      = HidNpadButton_Up | HidNpadButton_X;
-    constexpr u64 kBtnVolDown    = HidNpadButton_Down | HidNpadButton_B;
-    constexpr u64 kBtnNext       = HidNpadButton_Right | HidNpadButton_A;
-    constexpr u64 kBtnPrev       = HidNpadButton_Left | HidNpadButton_Y;
-    constexpr u64 kBtnRewind     = HidNpadButton_AnySL;
-    constexpr u64 kBtnFastFwd    = HidNpadButton_AnySR;
-    constexpr u64 kBtnMenu       = HidNpadButton_Plus | HidNpadButton_Minus;
+    // Physical symmetrical Joy-Con button groups
+    constexpr u64 kMaskTriggers   = HidNpadButton_L | HidNpadButton_ZL | HidNpadButton_R | HidNpadButton_ZR;
+    constexpr u64 kMaskStickClick = HidNpadButton_StickL | HidNpadButton_StickR;
+    constexpr u64 kMaskFaceUp     = HidNpadButton_Up | HidNpadButton_X;
+    constexpr u64 kMaskFaceDown   = HidNpadButton_Down | HidNpadButton_B;
+    constexpr u64 kMaskFaceRight  = HidNpadButton_Right | HidNpadButton_A;
+    constexpr u64 kMaskFaceLeft   = HidNpadButton_Left | HidNpadButton_Y;
+    constexpr u64 kMaskRailSL     = HidNpadButton_AnySL;
+    constexpr u64 kMaskRailSR     = HidNpadButton_AnySR;
+    constexpr u64 kBtnMenu        = HidNpadButton_Plus | HidNpadButton_Minus;
 
-    // Menu navigation masks (confirm = A / D-Pad Right / any trigger / Stick Click; back = B / D-Pad Down)
-    constexpr u64 kMenuConfirm   = HidNpadButton_A | HidNpadButton_Right | kBtnPlayPause;
-    constexpr u64 kMenuBack      = HidNpadButton_B | HidNpadButton_Down;
-    constexpr u64 kMenuSecondary = HidNpadButton_Y | HidNpadButton_Left;
-    constexpr u64 kMenuTertiary  = HidNpadButton_X | HidNpadButton_Up;
+    // Menu navigation masks (fixed so users can never lock themselves out of menus!)
+    constexpr u64 kMenuConfirm    = HidNpadButton_A | HidNpadButton_Right | kMaskTriggers | kMaskStickClick;
+    constexpr u64 kMenuBack       = HidNpadButton_B | HidNpadButton_Down;
+    constexpr u64 kMenuSecondary  = HidNpadButton_Y | HidNpadButton_Left;
+    constexpr u64 kMenuTertiary   = HidNpadButton_X | HidNpadButton_Up;
 
     // Dominant-axis analog stick reader for crisp menu navigation (zero diagonal misfires!)
     // Returns: 0=None, 1=Up, 2=Down, 3=Left, 4=Right
@@ -718,32 +1174,156 @@ void App::processInput(PadState& pad) {
     bool stickDownFire  = (stickDir == 2) && (stickJustPressed || (now - m_lastNavRepeatTick >= 180));
     bool stickLeftFire  = (stickDir == 3) && stickJustPressed;
     bool stickRightFire = (stickDir == 4) && stickJustPressed;
+    bool stickLeftRep   = (stickDir == 3) && (stickJustPressed || (now - m_lastHorizRepeatTick >= 150));
+    bool stickRightRep  = (stickDir == 4) && (stickJustPressed || (now - m_lastHorizRepeatTick >= 150));
     if (stickUpFire || stickDownFire) {
         m_lastNavRepeatTick = now;
     }
+    if (stickLeftRep || stickRightRep) {
+        m_lastHorizRepeatTick = now;
+    }
     m_prevStickDir = stickDir;
 
-    // Any button press wakes Screen Dim / Night Mode
-    if (m_state.screen_dimmed) {
-        if (kDown != 0) {
-            setScreenDimmed(false);
+    // Standby Clock (1st click) -> Night Dim (2nd click) -> Normal (3rd click or any other button)
+    if (m_state.screen_mode != ScreenMode::Normal) {
+        u64 dimMask = 0;
+        if (m_state.controls.triggers   == ControlAction::DimScreen) dimMask |= kMaskTriggers;
+        if (m_state.controls.stickClick == ControlAction::DimScreen) dimMask |= kMaskStickClick;
+        if (m_state.controls.faceUp     == ControlAction::DimScreen) dimMask |= kMaskFaceUp;
+        if (m_state.controls.faceDown   == ControlAction::DimScreen) dimMask |= kMaskFaceDown;
+        if (m_state.controls.faceRight  == ControlAction::DimScreen) dimMask |= kMaskFaceRight;
+        if (m_state.controls.faceLeft   == ControlAction::DimScreen) dimMask |= kMaskFaceLeft;
+        if (m_state.controls.railSL     == ControlAction::DimScreen) dimMask |= kMaskRailSL;
+        if (m_state.controls.railSR     == ControlAction::DimScreen) dimMask |= kMaskRailSR;
+        if (dimMask == 0) dimMask = kMaskStickClick;
+
+        if (kDown & dimMask) {
+            cycleScreenMode();
+        } else if (kDown != 0) {
+            setScreenMode(ScreenMode::Normal);
         }
         return;
     }
 
-    // Unified +/- Main Menu
+    // Unified +/- Grouped Main Menu (Left col: 0..6, Right col: 7..11)
     if (m_state.modal == UiModal::MainMenu) {
-        constexpr int kMenuCount = 8;
         if (kDown & (kMenuBack | kBtnMenu)) {
             m_state.modal = UiModal::None;
             return;
         }
+        int& cur = m_state.main_menu_cursor;
         if (stickUpFire) {
-            m_state.main_menu_cursor = (m_state.main_menu_cursor - 1 + kMenuCount) % kMenuCount;
+            if (cur <= 6) cur = (cur == 0) ? 6 : (cur - 1);
+            else          cur = (cur == 7) ? 11 : (cur - 1);
         } else if (stickDownFire) {
-            m_state.main_menu_cursor = (m_state.main_menu_cursor + 1) % kMenuCount;
+            if (cur <= 6) cur = (cur == 6) ? 0 : (cur + 1);
+            else          cur = (cur == 11) ? 7 : (cur + 1);
+        } else if (stickRightFire && cur <= 6) {
+            static const int kLeftToRight[7] = {7, 8, 9, 9, 10, 11, 11};
+            cur = kLeftToRight[cur];
+        } else if (stickLeftFire && cur >= 7) {
+            static const int kRightToLeft[5] = {0, 1, 2, 4, 5};
+            cur = kRightToLeft[cur - 7];
         } else if (kDown & kMenuConfirm) {
-            activateMainMenuItem(m_state.main_menu_cursor);
+            activateMainMenuItem(cur);
+        }
+        return;
+    }
+
+    // Wake-Up Alarm Clock Modal
+    if (m_state.modal == UiModal::AlarmSettings) {
+        constexpr int kAlarmRowCount = 8;
+        if (kDown & (kMenuBack | kBtnMenu)) {
+            m_state.modal = UiModal::MainMenu;
+            return;
+        }
+        if (stickUpFire) {
+            m_state.alarm_cursor = (m_state.alarm_cursor - 1 + kAlarmRowCount) % kAlarmRowCount;
+        } else if (stickDownFire) {
+            m_state.alarm_cursor = (m_state.alarm_cursor + 1) % kAlarmRowCount;
+        } else if (m_state.alarm_cursor == 4) {
+            if (stickLeftFire) {
+                m_state.alarm_day_cursor = (m_state.alarm_day_cursor - 1 + 7) % 7;
+            } else if (stickRightFire) {
+                m_state.alarm_day_cursor = (m_state.alarm_day_cursor + 1) % 7;
+            } else if (kDown & kMenuConfirm) {
+                toggleAlarmDay(m_state.alarm_day_cursor);
+            }
+        } else if (m_state.alarm_cursor == 2) {
+            if (kDown & kMaskRailSL) adjustAlarmSetting(2, -5);
+            else if (kDown & kMaskRailSR) adjustAlarmSetting(2, 5);
+            else if (stickLeftRep) adjustAlarmSetting(2, -1);
+            else if (stickRightRep || (kDown & kMenuConfirm)) adjustAlarmSetting(2, 1);
+        } else if (m_state.alarm_cursor == 1 || m_state.alarm_cursor == 6) {
+            if (stickLeftRep) adjustAlarmSetting(m_state.alarm_cursor, -1);
+            else if (stickRightRep || (kDown & kMenuConfirm)) adjustAlarmSetting(m_state.alarm_cursor, 1);
+        } else {
+            if (stickLeftFire) adjustAlarmSetting(m_state.alarm_cursor, -1);
+            else if (stickRightFire || (kDown & kMenuConfirm)) adjustAlarmSetting(m_state.alarm_cursor, 1);
+        }
+        return;
+    }
+
+    // Weather & Zip Code Modal
+    if (m_state.modal == UiModal::WeatherSettings) {
+        constexpr int kWeatherRowCount = 4;
+        if (kDown & (kMenuBack | kBtnMenu)) {
+            m_state.modal = UiModal::MainMenu;
+            return;
+        }
+        if (stickUpFire) {
+            m_state.weather_cursor = (m_state.weather_cursor - 1 + kWeatherRowCount) % kWeatherRowCount;
+        } else if (stickDownFire) {
+            m_state.weather_cursor = (m_state.weather_cursor + 1) % kWeatherRowCount;
+        } else if ((stickLeftFire || stickRightFire) && m_state.weather_cursor == 1) {
+            activateWeatherRow(1);
+        } else if (kDown & kMenuConfirm) {
+            activateWeatherRow(m_state.weather_cursor);
+        }
+        return;
+    }
+
+    // Switch-to-Switch Wi-Fi Sync Modal
+    if (m_state.modal == UiModal::SyncSwitch) {
+        int peerCount = static_cast<int>(m_state.sync_peers.size());
+        if (kDown & kMenuBack) {
+            m_state.modal = UiModal::MainMenu;
+            return;
+        }
+        if (stickUpFire && peerCount > 0) {
+            m_state.sync_cursor = (m_state.sync_cursor - 1 + peerCount) % peerCount;
+        } else if (stickDownFire && peerCount > 0) {
+            m_state.sync_cursor = (m_state.sync_cursor + 1) % peerCount;
+        } else if (kDown & kMenuTertiary) {
+            m_state.sync_selected_mode = (m_state.sync_selected_mode == SyncMode::Merge)
+                ? SyncMode::Mirror : SyncMode::Merge;
+        } else if (kDown & kMenuSecondary) {
+            scanSyncPeers();
+            showToast("Scanning Wi-Fi for other YotoSwitches...", 2000);
+        } else if (kDown & kBtnMenu) {
+            enterSyncIpWithKeyboard();
+        } else if ((kDown & kMenuConfirm) && peerCount > 0) {
+            int idx = std::clamp(m_state.sync_cursor, 0, peerCount - 1);
+            startSyncFromPeer(m_state.sync_peers[idx].ip, m_state.sync_peers[idx].port, m_state.sync_selected_mode);
+        }
+        return;
+    }
+
+    // Customize Joy-Con Controls Modal
+    if (m_state.modal == UiModal::ControlSettings) {
+        constexpr int kCtrlRowCount = 10;
+        if (kDown & (kMenuBack | kBtnMenu)) {
+            m_state.modal = UiModal::MainMenu;
+            return;
+        }
+        if (stickUpFire) {
+            m_state.control_settings_cursor = (m_state.control_settings_cursor - 1 + kCtrlRowCount) % kCtrlRowCount;
+        } else if (stickDownFire) {
+            m_state.control_settings_cursor = (m_state.control_settings_cursor + 1) % kCtrlRowCount;
+        } else if (stickLeftFire) {
+            cycleControlSetting(m_state.control_settings_cursor, -1);
+        } else if (stickRightFire || (kDown & kMenuConfirm)) {
+            cycleControlSetting(m_state.control_settings_cursor, 1);
         }
         return;
     }
@@ -832,7 +1412,7 @@ void App::processInput(PadState& pad) {
             showToast("Scanning Wi-Fi for Google Home speakers...", 2200);
         } else if (kDown & kMenuTertiary) {
             m_state.modal = UiModal::None;
-            setScreenDimmed(true);
+            setScreenMode(ScreenMode::Clock);
         } else if (kDown & kMenuConfirm) {
             if (m_state.cast_cursor == 0) {
                 disconnectCastDevice();
@@ -845,11 +1425,10 @@ void App::processInput(PadState& pad) {
     }
 
     // =========================================================================
-    // Main Playback Screen (Kid-friendly, 100% symmetrical on Left & Right Joy-Con!)
-    // Analog stick tilt is intentionally ignored here so kids never skip by accident.
+    // Main Playback Screen (Customizable, symmetrical on Left & Right Joy-Con!)
     // =========================================================================
 
-    // + or - opens the unified parent/setup Menu
+    // + or - always opens the unified parent/setup Menu
     if (kDown & kBtnMenu) {
         m_state.playlists = m_library.getPlaylists();
         m_state.cards = m_library.getCards();
@@ -858,101 +1437,119 @@ void App::processInput(PadState& pad) {
         return;
     }
 
-    // L / ZL / R / ZR / Stick Click = Play / Pause
-    if (kDown & kBtnPlayPause) {
-        if (m_cast.isActive()) {
-            if (!m_cast.getStatus().loaded && !m_state.active_playlist_id.empty()) {
-                playPlaylist(m_state.active_playlist_id, true);
-            } else {
-                m_cast.togglePlayPause();
-                saveCurrentResumeState();
+    struct SlotBinding {
+        u64 mask;
+        ControlAction action;
+    };
+    const SlotBinding bindings[] = {
+        {kMaskTriggers,   m_state.controls.triggers},
+        {kMaskStickClick, m_state.controls.stickClick},
+        {kMaskFaceUp,     m_state.controls.faceUp},
+        {kMaskFaceDown,   m_state.controls.faceDown},
+        {kMaskFaceRight,  m_state.controls.faceRight},
+        {kMaskFaceLeft,   m_state.controls.faceLeft},
+        {kMaskRailSL,     m_state.controls.railSL},
+        {kMaskRailSR,     m_state.controls.railSR},
+    };
+
+    // Build dynamic hold-action masks for Volume Up/Down and Fast Forward/Rewind
+    u64 volUpMask = 0, volDnMask = 0, ffMask = 0, rwMask = 0;
+    for (const auto& b : bindings) {
+        if (b.action == ControlAction::VolumeUp)         volUpMask |= b.mask;
+        else if (b.action == ControlAction::VolumeDown)  volDnMask |= b.mask;
+        else if (b.action == ControlAction::FastForward) ffMask    |= b.mask;
+        else if (b.action == ControlAction::Rewind)      rwMask    |= b.mask;
+        else if (b.action != ControlAction::None && (kDown & b.mask)) {
+            executeControlAction(b.action);
+            if (m_state.modal != UiModal::None || m_state.screen_mode != ScreenMode::Normal) return;
+        }
+    }
+
+    // Volume Up / Down (tap + smooth hold repeat)
+    if (volUpMask) {
+        if (kDown & volUpMask) {
+            adjustVolume(0.05f);
+            m_lastVolRepeatTick = now;
+        } else if ((kHeld & volUpMask) && (now - m_lastVolRepeatTick >= 140)) {
+            adjustVolume(0.05f);
+            m_lastVolRepeatTick = now;
+        }
+    }
+    if (volDnMask) {
+        if (kDown & volDnMask) {
+            adjustVolume(-0.05f);
+            m_lastVolRepeatTick = now;
+        } else if ((kHeld & volDnMask) && (now - m_lastVolRepeatTick >= 140)) {
+            adjustVolume(-0.05f);
+            m_lastVolRepeatTick = now;
+        }
+    }
+
+    // Fast Forward (tap = +15s; hold = continuous scrub)
+    if (ffMask) {
+        if (kDown & ffMask) {
+            m_ffHoldStart = now;
+            m_ffScrubbed = false;
+        }
+        if (kHeld & ffMask) {
+            if (now - m_ffHoldStart >= 320) {
+                m_state.scrubbing_ff = true;
+                if (now - m_lastScrubTick >= 120) {
+                    if (m_cast.isActive()) m_cast.seekRelative(5.0);
+                    else m_audio.seekRelative(3.0);
+                    m_lastScrubTick = now;
+                    m_ffScrubbed = true;
+                }
             }
-        } else if (!m_audio.getStatus().loaded && !m_state.active_playlist_id.empty()) {
-            playPlaylist(m_state.active_playlist_id, true);
         } else {
-            m_audio.togglePlayPause();
-            if (!m_audio.getStatus().playing) saveCurrentResumeState();
+            m_state.scrubbing_ff = false;
         }
-    }
-
-    // Discrete Face Buttons: A / D-Pad Right = Next Track; Y / D-Pad Left = Prev Track
-    if (kDown & kBtnNext) {
-        nextTrack(false);
-    }
-
-    if (kDown & kBtnPrev) {
-        prevTrack();
-    }
-
-    // Discrete Face Buttons: X / D-Pad Up = Volume Up; B / D-Pad Down = Volume Down
-    if (kDown & kBtnVolUp) {
-        adjustVolume(0.05f);
-        m_lastVolRepeatTick = now;
-    } else if ((kHeld & kBtnVolUp) && (now - m_lastVolRepeatTick >= 140)) {
-        adjustVolume(0.05f);
-        m_lastVolRepeatTick = now;
-    }
-
-    if (kDown & kBtnVolDown) {
-        adjustVolume(-0.05f);
-        m_lastVolRepeatTick = now;
-    } else if ((kHeld & kBtnVolDown) && (now - m_lastVolRepeatTick >= 140)) {
-        adjustVolume(-0.05f);
-        m_lastVolRepeatTick = now;
-    }
-
-    // Rail SR: tap = +15s fast forward; hold = continuous fast-forward scrub
-    if (kDown & kBtnFastFwd) {
-        m_ffHoldStart = now;
-        m_ffScrubbed = false;
-    }
-    if (kHeld & kBtnFastFwd) {
-        if (now - m_ffHoldStart >= 320) {
-            m_state.scrubbing_ff = true;
-            if (now - m_lastScrubTick >= 120) {
-                if (m_cast.isActive()) m_cast.seekRelative(5.0);
-                else m_audio.seekRelative(3.0);
-                m_lastScrubTick = now;
-                m_ffScrubbed = true;
+        if ((kUp & ffMask) && !(kHeld & ffMask)) {
+            if (!m_ffScrubbed) {
+                executeControlAction(ControlAction::FastForward);
             }
+            m_state.scrubbing_ff = false;
         }
     } else {
         m_state.scrubbing_ff = false;
     }
-    if ((kUp & kBtnFastFwd) && !(kHeld & kBtnFastFwd)) {
-        if (!m_ffScrubbed) {
-            if (m_cast.isActive()) m_cast.seekRelative(15.0);
-            else m_audio.seekRelative(15.0);
-            showToast("Fast Forward +15s", 1200);
-        }
-        m_state.scrubbing_ff = false;
-    }
 
-    // Rail SL: tap = -15s rewind; hold = continuous rewind scrub
-    if (kDown & kBtnRewind) {
-        m_rwHoldStart = now;
-        m_rwScrubbed = false;
-    }
-    if (kHeld & kBtnRewind) {
-        if (now - m_rwHoldStart >= 320) {
-            m_state.scrubbing_rw = true;
-            if (now - m_lastScrubTick >= 120) {
-                if (m_cast.isActive()) m_cast.seekRelative(-5.0);
-                else m_audio.seekRelative(-3.0);
-                m_lastScrubTick = now;
-                m_rwScrubbed = true;
+    // Rewind (tap = -15s; hold = continuous scrub)
+    if (rwMask) {
+        if (kDown & rwMask) {
+            m_rwHoldStart = now;
+            m_rwScrubbed = false;
+        }
+        if (kHeld & rwMask) {
+            if (now - m_rwHoldStart >= 320) {
+                m_state.scrubbing_rw = true;
+                if (now - m_lastScrubTick >= 120) {
+                    if (m_cast.isActive()) m_cast.seekRelative(-5.0);
+                    else m_audio.seekRelative(-3.0);
+                    m_lastScrubTick = now;
+                    m_rwScrubbed = true;
+                }
             }
+        } else {
+            m_state.scrubbing_rw = false;
+        }
+        if ((kUp & rwMask) && !(kHeld & rwMask)) {
+            if (!m_rwScrubbed) {
+                executeControlAction(ControlAction::Rewind);
+            }
+            m_state.scrubbing_rw = false;
         }
     } else {
         m_state.scrubbing_rw = false;
     }
-    if ((kUp & kBtnRewind) && !(kHeld & kBtnRewind)) {
-        if (!m_rwScrubbed) {
-            if (m_cast.isActive()) m_cast.seekRelative(-15.0);
-            else m_audio.seekRelative(-15.0);
-            showToast("Rewind -15s", 1200);
-        }
-        m_state.scrubbing_rw = false;
+
+    // Optional Analog Stick Tilt playback mode (defaults to Disabled / Kid-Safe)
+    if (m_state.controls.stickTilt == StickPlaybackMode::Tracks) {
+        if (stickRightFire) nextTrack(false);
+        else if (stickLeftFire) prevTrack();
+    } else if (m_state.controls.stickTilt == StickPlaybackMode::Volume) {
+        if (stickUpFire) adjustVolume(0.05f);
+        else if (stickDownFire) adjustVolume(-0.05f);
     }
 }
 
@@ -961,8 +1558,8 @@ void App::processTouch() {
     if (hidGetTouchScreenStates(&touchState, 1) > 0 && touchState.count > 0) {
         if (!m_prevTouchDown) {
             m_prevTouchDown = true;
-            if (m_state.screen_dimmed) {
-                setScreenDimmed(false);
+            if (m_state.screen_mode != ScreenMode::Normal) {
+                cycleScreenMode();
                 return;
             }
             int tx = static_cast<int>(touchState.touches[0].x);
@@ -1041,7 +1638,14 @@ void App::processTouch() {
                     break;
                 case TouchAction::CloseModal:
                     if (m_state.modal == UiModal::PairNfc) cancelPairing();
-                    else m_state.modal = UiModal::None;
+                    else if (m_state.modal == UiModal::ControlSettings ||
+                             m_state.modal == UiModal::SyncSwitch ||
+                             m_state.modal == UiModal::AlarmSettings ||
+                             m_state.modal == UiModal::WeatherSettings) {
+                        m_state.modal = UiModal::MainMenu;
+                    } else {
+                        m_state.modal = UiModal::None;
+                    }
                     break;
                 case TouchAction::SelectPlaylistIndex:
                     if (res.index >= 0 && res.index < static_cast<int>(m_state.playlists.size())) {
@@ -1107,7 +1711,47 @@ void App::processTouch() {
                     break;
                 case TouchAction::ToggleScreenDim:
                     m_state.modal = UiModal::None;
-                    setScreenDimmed(!m_state.screen_dimmed);
+                    cycleScreenMode();
+                    break;
+                case TouchAction::CycleControlSettingIndex:
+                    m_state.control_settings_cursor = res.index;
+                    cycleControlSetting(res.index, 1);
+                    break;
+                case TouchAction::SelectSyncPeerIndex:
+                    if (res.index >= 0 && res.index < static_cast<int>(m_state.sync_peers.size())) {
+                        m_state.sync_cursor = res.index;
+                        startSyncFromPeer(m_state.sync_peers[res.index].ip,
+                                          m_state.sync_peers[res.index].port,
+                                          m_state.sync_selected_mode);
+                    }
+                    break;
+                case TouchAction::RescanSyncPeers:
+                    scanSyncPeers();
+                    showToast("Scanning Wi-Fi for other YotoSwitches...", 2000);
+                    break;
+                case TouchAction::ToggleSyncMode:
+                    m_state.sync_selected_mode = (m_state.sync_selected_mode == SyncMode::Merge)
+                        ? SyncMode::Mirror : SyncMode::Merge;
+                    break;
+                case TouchAction::EnterSyncIpKeyboard:
+                    enterSyncIpWithKeyboard();
+                    break;
+                case TouchAction::CancelSync:
+                    m_sync.cancelSync();
+                    showToast("Cancelling sync...", 1800);
+                    break;
+                case TouchAction::AlarmRowAction:
+                    m_state.alarm_cursor = res.index;
+                    adjustAlarmSetting(res.index, 1);
+                    break;
+                case TouchAction::AlarmToggleDay:
+                    m_state.alarm_cursor = 4;
+                    m_state.alarm_day_cursor = res.index;
+                    toggleAlarmDay(res.index);
+                    break;
+                case TouchAction::WeatherRowAction:
+                    m_state.weather_cursor = res.index;
+                    activateWeatherRow(res.index);
                     break;
                 case TouchAction::None:
                 default:
@@ -1130,8 +1774,9 @@ void App::updatePlaybackState() {
         }
     }
 
-    // Keep Switch awake while playing locally or casting over Wi-Fi so HTTP streams never die
-    bool shouldStayAwake = m_cast.isActive() || m_audio.getStatus().playing;
+    // Keep Switch awake while playing locally, casting, syncing, or displaying Standby Clock / Night Dim
+    bool shouldStayAwake = m_cast.isActive() || m_audio.getStatus().playing ||
+                           m_sync.getProgress().syncing || m_state.screen_mode != ScreenMode::Normal;
     if (shouldStayAwake != m_mediaPlaybackAwake) {
         appletSetMediaPlaybackState(shouldStayAwake);
         m_mediaPlaybackAwake = shouldStayAwake;
@@ -1147,9 +1792,27 @@ void App::updatePlaybackState() {
         saveCurrentResumeState();
         m_lastResumeSaveTick = now;
     }
+
+    checkAlarmTrigger();
 }
 
 void App::refreshUiSnapshot() {
+    m_state.weather = m_weather.getStatus();
+    m_state.sync = m_sync.getProgress();
+    m_state.sync_peers = m_sync.getPeers();
+    std::string savedSyncIp = m_library.getSettings().last_sync_ip;
+    if (!savedSyncIp.empty()) {
+        bool exists = std::any_of(m_state.sync_peers.begin(), m_state.sync_peers.end(),
+                                  [&](const SyncPeer& p) { return p.ip == savedSyncIp; });
+        if (!exists && savedSyncIp != m_state.server_ip) {
+            SyncPeer sp;
+            sp.ip = savedSyncIp;
+            sp.port = 8080;
+            sp.saved = true;
+            m_state.sync_peers.push_back(std::move(sp));
+        }
+    }
+
     m_state.cast = m_cast.getStatus();
     m_state.cast_devices = m_cast.getDevices();
     // Ensure saved speakers are always listed even before mDNS scan completes
@@ -1229,7 +1892,8 @@ void App::refreshUiSnapshot() {
     snap.cast_device_name = m_state.cast.device_name;
     snap.cast_device_ip = m_state.cast.device_ip;
     snap.cast_status = m_state.cast.status_message;
-    snap.screen_dimmed = m_state.screen_dimmed;
+    snap.screen_dimmed = (m_state.screen_mode != ScreenMode::Normal);
+    snap.screen_mode = static_cast<int>(m_state.screen_mode);
 
     for (const auto& pl : m_state.playlists) {
         if (pl.id == m_state.active_playlist_id) {

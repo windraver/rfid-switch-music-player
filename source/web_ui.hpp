@@ -146,6 +146,8 @@ inline constexpr const char* kWebUiHtml = R"HTML(<!DOCTYPE html>
   <button class="tab active" onclick="showTab('playlists', this)">Playlists &amp; MP3s</button>
   <button class="tab" onclick="showTab('cards', this)">NFC Cards (NTAG215)</button>
   <button class="tab" onclick="showTab('player', this)">Remote Player</button>
+  <button class="tab" onclick="showTab('clock', this)">Alarm &amp; Weather</button>
+  <button class="tab" onclick="showTab('sync', this)">Sync Switches</button>
 </div>
 
 <main>
@@ -346,7 +348,7 @@ inline constexpr const char* kWebUiHtml = R"HTML(<!DOCTYPE html>
         <div class="row">
           <button class="btn sec sm" id="rp-repeat" onclick="cycleRepeat()">Repeat: Playlist</button>
           <button class="btn sec sm" id="rp-shuffle" onclick="toggleShuffle()">Shuffle: Off</button>
-          <button class="btn sec sm" id="rp-dim" onclick="ctrl({action:'toggle_dim'})">🌙 Dim Screen</button>
+          <button class="btn sec sm" id="rp-dim" onclick="ctrl({action:'toggle_dim'})">🕒 Clock Mode</button>
         </div>
       </div>
     </div>
@@ -378,6 +380,126 @@ inline constexpr const char* kWebUiHtml = R"HTML(<!DOCTYPE html>
           <input type="text" id="cast-add-port" value="8009">
         </div>
         <button class="btn sec" onclick="saveCastSpeaker()">+ Save Speaker</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: ALARM & WEATHER -->
+  <section id="tab-clock" class="panel">
+    <div class="card" style="border-color:var(--accent); margin-bottom:16px;">
+      <div class="row between">
+        <div>
+          <strong style="font-size:16px;">⏰ Wake-Up Alarm Clock</strong>
+          <div id="alm-summary" style="font-size:13px; color:var(--muted); margin-top:2px;">Loading alarm settings...</div>
+        </div>
+        <div class="row">
+          <label style="display:flex; align-items:center; gap:6px; margin:0; font-size:14px; color:var(--text);">
+            <input type="checkbox" id="alm-enabled" style="width:auto;" onchange="saveAlarm()"> Enabled
+          </label>
+          <button class="btn sec sm" onclick="testAlarm()">▶ Test Alarm</button>
+        </div>
+      </div>
+      <div class="row" style="align-items:flex-end; margin-top:6px;">
+        <div style="width:140px;">
+          <label>Wake-Up Time</label>
+          <input type="time" id="alm-time" value="07:00">
+        </div>
+        <div style="flex:1; min-width:180px;">
+          <label>Wake-Up Playlist</label>
+          <select id="alm-playlist"></select>
+        </div>
+        <div style="width:160px;">
+          <label>Alarm Volume (<span id="alm-vol-lbl">75%</span>)</label>
+          <input type="range" id="alm-vol" min="10" max="100" step="5" value="75" oninput="document.getElementById('alm-vol-lbl').textContent=this.value+'%'">
+        </div>
+      </div>
+      <div class="row" style="margin-top:8px; align-items:center;">
+        <label style="display:flex; align-items:center; gap:6px; margin:0 12px 0 0; font-size:13px; color:var(--text);">
+          <input type="checkbox" id="alm-repeat" style="width:auto;" onchange="toggleAlarmRepeatUI()"> Repeat on days:
+        </label>
+        <div id="alm-days-wrap" class="row" style="gap:6px;">
+          <label style="margin:0;"><input type="checkbox" class="alm-day" data-bit="0" style="width:auto;"> Sun</label>
+          <label style="margin:0;"><input type="checkbox" class="alm-day" data-bit="1" style="width:auto;"> Mon</label>
+          <label style="margin:0;"><input type="checkbox" class="alm-day" data-bit="2" style="width:auto;"> Tue</label>
+          <label style="margin:0;"><input type="checkbox" class="alm-day" data-bit="3" style="width:auto;"> Wed</label>
+          <label style="margin:0;"><input type="checkbox" class="alm-day" data-bit="4" style="width:auto;"> Thu</label>
+          <label style="margin:0;"><input type="checkbox" class="alm-day" data-bit="5" style="width:auto;"> Fri</label>
+          <label style="margin:0;"><input type="checkbox" class="alm-day" data-bit="6" style="width:auto;"> Sat</label>
+        </div>
+      </div>
+      <div class="row" style="margin-top:10px;">
+        <button class="btn" onclick="saveAlarm()">Save Alarm</button>
+        <button class="btn sec sm" onclick="setAlarmDaysPreset(0x3E)">Weekdays</button>
+        <button class="btn sec sm" onclick="setAlarmDaysPreset(0x41)">Weekends</button>
+        <button class="btn sec sm" onclick="setAlarmDaysPreset(0x7F)">Every Day</button>
+      </div>
+    </div>
+
+    <div class="card" style="border-color:var(--cyan);">
+      <div class="row between">
+        <div>
+          <strong style="font-size:16px;">🌤 Standby Clock Weather (Open-Meteo)</strong>
+          <div id="wx-summary" style="font-size:13px; color:var(--muted); margin-top:2px;">Enter a zip code or city name (no API key needed)</div>
+        </div>
+        <button class="btn cyan sm" onclick="refreshWeather()">↻ Refresh</button>
+      </div>
+      <div class="row" style="align-items:flex-end; margin-top:6px;">
+        <div style="flex:1; min-width:180px;">
+          <label>Zip Code or City Name</label>
+          <input type="text" id="wx-zip" placeholder="e.g. 90210 or Seattle">
+        </div>
+        <div style="width:170px;">
+          <label>Temperature Units</label>
+          <select id="wx-unit">
+            <option value="F">Fahrenheit (°F)</option>
+            <option value="C">Celsius (°C)</option>
+          </select>
+        </div>
+        <button class="btn" onclick="saveWeather()">Save Weather</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 5: SWITCH-TO-SWITCH SYNC -->
+  <section id="tab-sync" class="panel">
+    <div class="card" style="border-color:var(--green); margin-bottom:16px;">
+      <div class="row between">
+        <div>
+          <strong style="font-size:16px;">🔄 Sync Playlists, MP3s &amp; NFC Cards From Another Switch</strong>
+          <div style="font-size:13px; color:var(--muted); margin-top:2px;">
+            Open YotoSwitch on both Switches on the same Wi-Fi. Shared NTAG215 cards will automatically work on both!
+          </div>
+        </div>
+        <button class="btn cyan sm" id="btn-sync-scan" onclick="scanSyncPeers()">🔍 Find Switches</button>
+      </div>
+      <div id="sync-peers-list" class="grid" style="margin-top:10px;"></div>
+      <hr style="border:0; border-top:1px solid var(--border); margin:12px 0;">
+      <div class="row" style="align-items:flex-end;">
+        <div style="flex:1; min-width:170px;">
+          <label>Source Switch IP Address</label>
+          <input type="text" id="sync-ip" placeholder="e.g. 192.168.1.42">
+        </div>
+        <div style="width:92px;">
+          <label>Port</label>
+          <input type="text" id="sync-port" value="8080">
+        </div>
+        <div style="flex:1; min-width:210px;">
+          <label>Sync Mode</label>
+          <select id="sync-mode">
+            <option value="merge">Smart Merge (Keep this Switch's extra playlists)</option>
+            <option value="mirror">Exact Mirror (Match source Switch exactly)</option>
+          </select>
+        </div>
+        <button class="btn green" id="btn-sync-start" onclick="startSyncFromInput()">Start Sync</button>
+        <button class="btn danger" id="btn-sync-cancel" style="display:none;" onclick="cancelSync()">Cancel</button>
+      </div>
+      <div id="sync-progress-box" style="margin-top:12px; display:none;">
+        <div class="row between">
+          <strong id="sync-status-msg" style="font-size:13px;">Ready</strong>
+          <small id="sync-pct">0%</small>
+        </div>
+        <div class="progress-wrap" style="margin-top:6px;"><div class="progress-bar" id="sync-bar" style="background:var(--green);"></div></div>
+        <small id="sync-detail" style="color:var(--muted); display:block; margin-top:6px;"></small>
       </div>
     </div>
   </section>
@@ -418,6 +540,8 @@ function showTab(name, btn) {
   document.getElementById('tab-' + name).classList.add('active');
   if (btn) btn.classList.add('active');
   if (name === 'player') loadCastDevices();
+  if (name === 'clock') loadClockSettings();
+  if (name === 'sync') pollSyncStatus();
 }
 
 function initColorPicker() {
@@ -467,6 +591,13 @@ function populateSelects() {
     sel.innerHTML = playlists.map(p => `<option value="${p.id}">${esc(p.name)} (${p.tracks.length} tracks)</option>`).join('');
     if (prev && playlists.some(p => p.id === prev)) sel.value = prev;
   });
+  const almSel = document.getElementById('alm-playlist');
+  if (almSel) {
+    const prev = almSel.value;
+    almSel.innerHTML = '<option value="">(Current / First Playlist)</option>' +
+      playlists.map(p => `<option value="${p.id}">${esc(p.name)} (${p.tracks.length} tracks)</option>`).join('');
+    if (prev) almSel.value = prev;
+  }
 }
 
 function esc(s) {
@@ -880,6 +1011,184 @@ async function deleteSavedCast(ip) {
   loadCastDevices();
 }
 
+let wasSyncing = false;
+async function pollSyncStatus() {
+  try {
+    const s = await api('/api/sync/status');
+    if (!s || !s.ok) return;
+    document.getElementById('btn-sync-scan').textContent = s.scanning ? 'Scanning...' : '🔍 Find Switches';
+    const ipIn = document.getElementById('sync-ip');
+    if (!ipIn.value && s.last_sync_ip) ipIn.value = s.last_sync_ip;
+
+    const list = document.getElementById('sync-peers-list');
+    const peers = s.peers || [];
+    if (!peers.length) {
+      list.innerHTML = '<div style="font-size:13px; color:var(--muted);">No other Switches found yet. Open YotoSwitch on both Switches and click <b>Find Switches</b>, or type its IP below.</div>';
+    } else {
+      list.innerHTML = peers.map(p => `
+        <div class="card" style="padding:12px;">
+          <div class="row between">
+            <div>
+              <strong>🎮 Switch @ ${esc(p.ip)}</strong>
+              <div style="font-size:12px; color:var(--muted);">${p.saved && !p.playlist_count ? 'Last synced Switch' : (p.playlist_count + ' playlists · ' + p.card_count + ' NFC cards')}</div>
+            </div>
+            <button class="btn green sm" data-ip="${esc(p.ip)}" data-port="${p.port}" onclick="startSyncFrom(this.dataset.ip, Number(this.dataset.port))">Sync From Here</button>
+          </div>
+        </div>`).join('');
+    }
+
+    const box = document.getElementById('sync-progress-box');
+    const startBtn = document.getElementById('btn-sync-start');
+    const cancelBtn = document.getElementById('btn-sync-cancel');
+    if (s.syncing || s.succeeded || s.failed) {
+      box.style.display = 'block';
+      document.getElementById('sync-status-msg').textContent = s.status_message || '';
+      const pct = s.total_items > 0 ? Math.min(100, Math.round((s.completed_items / s.total_items) * 100)) : 0;
+      document.getElementById('sync-pct').textContent = pct + '%';
+      document.getElementById('sync-bar').style.width = pct + '%';
+      document.getElementById('sync-detail').textContent = s.current_item
+        ? ('Current: ' + s.current_item + ' · Downloaded: ' + s.tracks_downloaded + ' · Skipped: ' + s.tracks_skipped)
+        : ('Playlists: ' + s.playlists_synced + ' · New MP3s: ' + s.tracks_downloaded + ' · Skipped: ' + s.tracks_skipped + ' · Cards: ' + s.cards_synced);
+    }
+    startBtn.disabled = !!s.syncing;
+    cancelBtn.style.display = s.syncing ? 'inline-block' : 'none';
+
+    if (wasSyncing && !s.syncing && s.succeeded) {
+      toast('Switch sync complete!');
+      loadAll();
+    }
+    wasSyncing = !!s.syncing;
+  } catch (e) {}
+}
+
+async function scanSyncPeers() {
+  await api('/api/sync/scan', { method: 'POST' });
+  toast('Scanning Wi-Fi for other YotoSwitches...');
+  pollSyncStatus();
+  setTimeout(pollSyncStatus, 1600);
+}
+
+async function startSyncFrom(ip, port) {
+  const mode = document.getElementById('sync-mode').value;
+  document.getElementById('sync-ip').value = ip;
+  const res = await api('/api/sync/start', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ ip, port: port || 8080, mode })
+  });
+  if (res.ok) {
+    toast('Sync started from ' + ip);
+    pollSyncStatus();
+  }
+}
+
+async function startSyncFromInput() {
+  const ip = document.getElementById('sync-ip').value.trim();
+  const port = parseInt(document.getElementById('sync-port').value, 10) || 8080;
+  if (!ip) return toast('Enter the other Switch IP address first');
+  await startSyncFrom(ip, port);
+}
+
+async function cancelSync() {
+  await api('/api/sync/cancel', { method: 'POST' });
+  toast('Cancelling sync...');
+}
+
+function toggleAlarmRepeatUI() {
+  const rep = document.getElementById('alm-repeat').checked;
+  document.getElementById('alm-days-wrap').style.opacity = rep ? '1' : '0.45';
+}
+
+function setAlarmDaysPreset(mask) {
+  document.getElementById('alm-repeat').checked = true;
+  document.querySelectorAll('.alm-day').forEach(cb => {
+    cb.checked = !!(mask & (1 << Number(cb.dataset.bit)));
+  });
+  toggleAlarmRepeatUI();
+}
+
+async function loadClockSettings() {
+  try {
+    const [a, w] = await Promise.all([api('/api/alarm'), api('/api/weather')]);
+    if (a && a.ok) {
+      document.getElementById('alm-enabled').checked = !!a.enabled;
+      const hh = String(a.hour24 || 0).padStart(2, '0');
+      const mm = String(a.minute || 0).padStart(2, '0');
+      document.getElementById('alm-time').value = hh + ':' + mm;
+      document.getElementById('alm-playlist').value = a.playlist_id || '';
+      const vp = Math.round((a.volume || 0.75) * 100);
+      document.getElementById('alm-vol').value = vp;
+      document.getElementById('alm-vol-lbl').textContent = vp + '%';
+      document.getElementById('alm-repeat').checked = !!a.repeat;
+      const mask = a.days_mask || 0;
+      document.querySelectorAll('.alm-day').forEach(cb => {
+        cb.checked = !!(mask & (1 << Number(cb.dataset.bit)));
+      });
+      toggleAlarmRepeatUI();
+      document.getElementById('alm-summary').textContent = a.enabled
+        ? ('Armed: ' + a.time_12h + ' · ' + a.schedule_text + ' · ' + vp + '% Vol')
+        : 'Alarm is OFF';
+    }
+    if (w && w.ok) {
+      document.getElementById('wx-zip').value = w.zip_code || '';
+      document.getElementById('wx-unit').value = w.use_celsius ? 'C' : 'F';
+      const u = w.use_celsius ? '°C' : '°F';
+      document.getElementById('wx-summary').textContent = w.valid
+        ? ((w.location_name || w.zip_code) + ': ' + Math.round(w.temp) + u + ' · ' + w.condition_text +
+           ' (H: ' + Math.round(w.temp_high) + '° L: ' + Math.round(w.temp_low) + '°)')
+        : (w.status_message || 'Enter a zip code or city name (powered by Open-Meteo)');
+    }
+  } catch (e) {}
+}
+
+async function saveAlarm() {
+  const parts = (document.getElementById('alm-time').value || '07:00').split(':');
+  const hour24 = parseInt(parts[0], 10) || 0;
+  const minute = parseInt(parts[1], 10) || 0;
+  let days_mask = 0;
+  document.querySelectorAll('.alm-day').forEach(cb => {
+    if (cb.checked) days_mask |= (1 << Number(cb.dataset.bit));
+  });
+  const repeat = document.getElementById('alm-repeat').checked && days_mask !== 0;
+  const payload = {
+    enabled: document.getElementById('alm-enabled').checked,
+    hour24, minute, repeat, days_mask,
+    playlist_id: document.getElementById('alm-playlist').value,
+    volume: Number(document.getElementById('alm-vol').value) / 100
+  };
+  const res = await api('/api/alarm', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify(payload)
+  });
+  if (res.ok) {
+    toast('Alarm saved: ' + (res.enabled ? (res.time_12h + ' · ' + res.schedule_text) : 'OFF'));
+    loadClockSettings();
+  }
+}
+
+async function testAlarm() {
+  await api('/api/alarm/test', { method: 'POST' });
+  toast('Testing alarm on Switch!');
+}
+
+async function saveWeather() {
+  const zip_code = document.getElementById('wx-zip').value.trim();
+  const use_celsius = document.getElementById('wx-unit').value === 'C';
+  const res = await api('/api/weather', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ zip_code, use_celsius })
+  });
+  if (res.ok) {
+    toast(zip_code ? ('Fetching weather for ' + zip_code + '...') : 'Weather cleared');
+    setTimeout(loadClockSettings, 1600);
+  }
+}
+
+async function refreshWeather() {
+  await api('/api/weather/refresh', { method: 'POST' });
+  toast('Refreshing weather from Open-Meteo...');
+  setTimeout(loadClockSettings, 1600);
+}
+
 let prevCardCount = -1;
 async function pollStatus() {
   try {
@@ -935,7 +1244,8 @@ async function pollStatus() {
     const repNames = ['Off', 'Playlist', 'Track'];
     document.getElementById('rp-repeat').textContent = 'Repeat: ' + repNames[s.repeat_mode || 0];
     document.getElementById('rp-shuffle').textContent = 'Shuffle: ' + (s.shuffle ? 'On' : 'Off');
-    document.getElementById('rp-dim').textContent = s.screen_dimmed ? '☀ Wake Screen' : '🌙 Dim Screen';
+    const sm = typeof s.screen_mode === 'number' ? s.screen_mode : (s.screen_dimmed ? 2 : 0);
+    document.getElementById('rp-dim').textContent = sm === 1 ? '🌙 Night Dim' : (sm === 2 ? '☀ Wake Screen' : '🕒 Clock Mode');
     const castSt = document.getElementById('cast-status-txt');
     if (castSt) {
       castSt.textContent = s.cast_connected
@@ -968,7 +1278,12 @@ document.getElementById('mp3-input').addEventListener('change', e => {
 initColorPicker();
 loadAll();
 pollStatus();
-setInterval(pollStatus, 1200);
+setInterval(() => {
+  pollStatus();
+  if (document.getElementById('tab-sync').classList.contains('active') || wasSyncing) {
+    pollSyncStatus();
+  }
+}, 1200);
 </script>
 </body>
 </html>

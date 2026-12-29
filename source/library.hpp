@@ -11,6 +11,7 @@ struct TrackInfo {
     std::string title;
     std::string artist;
     double duration_sec = 0.0;
+    uint64_t file_size = 0;
 };
 
 struct Playlist {
@@ -42,11 +43,79 @@ enum class RepeatMode {
     Single = 2
 };
 
+enum class ControlAction {
+    None = 0,
+    PlayPause,
+    NextTrack,
+    PrevTrack,
+    VolumeUp,
+    VolumeDown,
+    FastForward,
+    Rewind,
+    DimScreen,
+    ToggleRepeat,
+    ToggleShuffle,
+    OpenPlaylists,
+    OpenCast,
+    OpenPairNfc,
+    OpenServerQr,
+    Count
+};
+
+enum class StickPlaybackMode {
+    Disabled = 0,
+    Tracks = 1,
+    Volume = 2,
+    Count = 3
+};
+
+struct ControlConfig {
+    ControlAction triggers   = ControlAction::PlayPause;   // L / ZL / R / ZR
+    ControlAction stickClick = ControlAction::DimScreen;   // L3 / R3
+    ControlAction faceUp     = ControlAction::VolumeUp;    // D-Pad Up / X
+    ControlAction faceDown   = ControlAction::VolumeDown;  // D-Pad Down / B
+    ControlAction faceRight  = ControlAction::NextTrack;   // D-Pad Right / A
+    ControlAction faceLeft   = ControlAction::PrevTrack;   // D-Pad Left / Y
+    ControlAction railSL     = ControlAction::Rewind;      // SL (left rail)
+    ControlAction railSR     = ControlAction::FastForward; // SR (right rail)
+    StickPlaybackMode stickTilt = StickPlaybackMode::Disabled;
+};
+
+const char* controlActionName(ControlAction action);
+const char* stickPlaybackModeName(StickPlaybackMode mode);
+
+struct WeatherConfig {
+    std::string zip_code;       // e.g. "90210" or city name "Seattle"
+    std::string location_name;  // resolved display name, e.g. "Beverly Hills, CA"
+    double latitude = 0.0;
+    double longitude = 0.0;
+    bool has_coords = false;
+    bool use_celsius = false;   // default Fahrenheit
+};
+
+struct AlarmConfig {
+    bool enabled = false;
+    int hour24 = 7;             // 0..23 (default 7:00 AM)
+    int minute = 0;             // 0..59
+    bool repeat = true;         // false = Once (auto-disables after firing)
+    uint8_t days_mask = 0x3E;   // bit 0=Sun .. bit 6=Sat (default Mon-Fri = 0x3E)
+    std::string playlist_id;    // playlist to start on wake-up (empty = active or first playlist)
+    float volume = 0.75f;       // 0.10..1.00
+};
+
+std::string formatAlarmTime12h(int hour24, int minute);
+std::string formatAlarmSchedule(const AlarmConfig& cfg);
+bool shouldAlarmTrigger(const AlarmConfig& cfg, int wday, int hour24, int minute);
+
 struct AppSettings {
     float volume = 0.85f;
     RepeatMode repeat_mode = RepeatMode::Playlist;
     bool shuffle = false;
     std::string last_playlist_id;
+    std::string last_sync_ip;
+    ControlConfig controls;
+    WeatherConfig weather;
+    AlarmConfig alarm;
 };
 
 class Library {
@@ -66,6 +135,7 @@ public:
     std::vector<Playlist> getPlaylists() const;
     std::optional<Playlist> getPlaylistById(const std::string& id) const;
     std::string createPlaylist(const std::string& name, const std::string& color = "#FF7043", const std::string& icon = "music");
+    bool upsertPlaylistWithId(const std::string& id, const std::string& name, const std::string& color, const std::string& icon);
     bool updatePlaylist(const std::string& id, const std::string& name, const std::string& color, const std::string& icon);
     bool deletePlaylist(const std::string& id);
     bool setPlaylistCover(const std::string& id, const std::string& coverFilename);
@@ -94,6 +164,10 @@ public:
     void setRepeatMode(RepeatMode mode);
     void setShuffle(bool shuffle);
     void setLastPlaylistId(const std::string& playlistId);
+    void setLastSyncIp(const std::string& ip);
+    void setControlConfig(const ControlConfig& cfg);
+    void setWeatherConfig(const WeatherConfig& cfg);
+    void setAlarmConfig(const AlarmConfig& cfg);
 
     // Utilities
     static std::string normalizeUid(const std::string& raw);

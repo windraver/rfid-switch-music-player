@@ -225,9 +225,11 @@ bool UiRenderer::init(const std::string& baseDir) {
         };
         m_fontSmall   = openShared(18);
         m_fontBody    = openShared(22);
-        m_fontHeading = openShared(28);
-        m_fontTitle   = openShared(36);
-        m_fontHuge    = openShared(46);
+        m_fontHeading    = openShared(28);
+        m_fontTitle      = openShared(36);
+        m_fontHuge       = openShared(46);
+        m_fontClockAmPm  = openShared(80);
+        m_fontClockGiant = openShared(268);
     }
 
     return true;
@@ -240,8 +242,10 @@ void UiRenderer::shutdown() {
     if (m_fontSmall)   { TTF_CloseFont(m_fontSmall);   m_fontSmall = nullptr; }
     if (m_fontBody)    { TTF_CloseFont(m_fontBody);    m_fontBody = nullptr; }
     if (m_fontHeading) { TTF_CloseFont(m_fontHeading); m_fontHeading = nullptr; }
-    if (m_fontTitle)   { TTF_CloseFont(m_fontTitle);   m_fontTitle = nullptr; }
-    if (m_fontHuge)    { TTF_CloseFont(m_fontHuge);    m_fontHuge = nullptr; }
+    if (m_fontTitle)      { TTF_CloseFont(m_fontTitle);      m_fontTitle = nullptr; }
+    if (m_fontHuge)       { TTF_CloseFont(m_fontHuge);       m_fontHuge = nullptr; }
+    if (m_fontClockAmPm)  { TTF_CloseFont(m_fontClockAmPm);  m_fontClockAmPm = nullptr; }
+    if (m_fontClockGiant) { TTF_CloseFont(m_fontClockGiant); m_fontClockGiant = nullptr; }
 
     if (m_renderer) { SDL_DestroyRenderer(m_renderer); m_renderer = nullptr; }
     if (m_window)   { SDL_DestroyWindow(m_window);     m_window = nullptr; }
@@ -306,6 +310,46 @@ std::string UiRenderer::formatTime(double seconds) {
         std::snprintf(buf, sizeof(buf), "%02d:%02d", m, s);
     }
     return std::string(buf);
+}
+
+void UiRenderer::getClock12HourParts(std::string& outTime, std::string& outAmPm) {
+    time_t now = time(nullptr);
+    struct tm* lt = localtime(&now);
+    if (!lt) {
+        outTime = "--:--";
+        outAmPm = "";
+        return;
+    }
+    int hour24 = lt->tm_hour;
+    outAmPm = (hour24 >= 12) ? "PM" : "AM";
+    int hour12 = hour24 % 12;
+    if (hour12 == 0) hour12 = 12;
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%d:%02d", hour12, lt->tm_min);
+    outTime = buf;
+}
+
+std::string UiRenderer::formatClock12Hour() {
+    std::string t, ampm;
+    getClock12HourParts(t, ampm);
+    return ampm.empty() ? t : (t + " " + ampm);
+}
+
+std::string UiRenderer::formatDateLong() {
+    time_t now = time(nullptr);
+    struct tm lt {};
+    localtime_r(&now, &lt);
+    char buf[64] = "";
+    if (std::strftime(buf, sizeof(buf), "%A, %B %d", &lt) == 0) {
+        return "";
+    }
+    // Strip leading zero from day of month (e.g. "December 05" -> "December 5")
+    std::string out(buf);
+    size_t sp = out.rfind(' ');
+    if (sp != std::string::npos && sp + 2 < out.size() && out[sp + 1] == '0') {
+        out.erase(sp + 1, 1);
+    }
+    return out;
 }
 
 void UiRenderer::drawText(TTF_Font* font, const std::string& text, int x, int y,
@@ -435,17 +479,14 @@ void UiRenderer::drawTopBar(const UiState& state) {
     filledCircleRGBA(m_renderer, 270, 33, 6, nfcDot.r, nfcDot.g, nfcDot.b, 255);
     drawText(m_fontSmall, nfcLabel, 286, 21, {225, 230, 240, 255});
 
-    // Clock (center — tappable to toggle Screen Dim / Night Mode!)
-    time_t now = time(nullptr);
-    struct tm* lt = localtime(&now);
-    char clockBuf[16] = "--:--";
-    if (lt) std::snprintf(clockBuf, sizeof(clockBuf), "%02d:%02d", lt->tm_hour, lt->tm_min);
-    SDL_Rect clockHit{kScreenW / 2 - 58, 10, 116, 46};
-    drawText(m_fontHeading, clockBuf, kScreenW / 2, 16, {255, 248, 236, 255}, 0, true);
+    // Clock (center — 12-hour AM/PM, tappable to toggle Screen Dim / Night Mode!)
+    std::string clockStr = formatClock12Hour();
+    SDL_Rect clockHit{kScreenW / 2 - 74, 10, 148, 46};
+    drawText(m_fontHeading, clockStr, kScreenW / 2, 16, {255, 248, 236, 255}, 0, true);
     m_hitBoxes.push_back({clockHit, TouchAction::ToggleScreenDim, 0});
 
     // Web server pill (tappable to open QR!)
-    SDL_Rect serverBtn{716, 14, 266, 38};
+    SDL_Rect serverBtn{724, 14, 258, 38};
     drawRoundedPanel(m_renderer, serverBtn.x, serverBtn.y, serverBtn.w, serverBtn.h, 19, {34, 44, 62, 255});
     drawRoundedOutline(m_renderer, serverBtn.x, serverBtn.y, serverBtn.w, serverBtn.h, 19, {41, 182, 246, 180});
     std::string urlShort = state.server_url.empty() ? "Server Starting..." : state.server_url;
@@ -676,8 +717,29 @@ void UiRenderer::drawMainStage(const UiState& state) {
         m_hitBoxes.push_back({rc, act, 0});
     };
 
-    drawCtrlBtn(centerX - 260, ctrlY + 38, 108, 76, "|<<", "Y / Lt", {40, 46, 62, 255}, TouchAction::PrevTrack);
-    drawCtrlBtn(centerX - 138, ctrlY + 38, 108, 76, "<< 15", "SL",
+    auto hintFor = [&](ControlAction act) -> std::string {
+        const auto& c = state.controls;
+        if (c.triggers == act)   return "L / R";
+        if (c.faceRight == act)  return "A / Rt";
+        if (c.faceLeft == act)   return "Y / Lt";
+        if (c.faceUp == act)     return "X / Up";
+        if (c.faceDown == act)   return "B / Dn";
+        if (c.railSL == act)     return "SL";
+        if (c.railSR == act)     return "SR";
+        if (c.stickClick == act) return "Click";
+        if (act == ControlAction::PrevTrack && c.stickTilt == StickPlaybackMode::Tracks) return "Stick <";
+        if (act == ControlAction::NextTrack && c.stickTilt == StickPlaybackMode::Tracks) return "Stick >";
+        return "";
+    };
+
+    std::string hPrev = hintFor(ControlAction::PrevTrack);
+    std::string hRw   = hintFor(ControlAction::Rewind);
+    std::string hPlay = hintFor(ControlAction::PlayPause);
+    std::string hFf   = hintFor(ControlAction::FastForward);
+    std::string hNext = hintFor(ControlAction::NextTrack);
+
+    drawCtrlBtn(centerX - 260, ctrlY + 38, 108, 76, "|<<", hPrev.c_str(), {40, 46, 62, 255}, TouchAction::PrevTrack);
+    drawCtrlBtn(centerX - 138, ctrlY + 38, 108, 76, "<< 15", hRw.c_str(),
                 state.scrubbing_rw ? theme : SDL_Color{40, 46, 62, 255}, TouchAction::Rewind15);
 
     // Giant Play / Pause circle
@@ -688,12 +750,12 @@ void UiRenderer::drawMainStage(const UiState& state) {
                      static_cast<Uint8>(std::min(255, theme.g + 18)),
                      static_cast<Uint8>(std::min(255, theme.b + 18)), 255);
     drawText(m_fontTitle, state.audio.playing ? "||" : ">", centerX, ctrlY + 12, {255, 255, 255, 255}, 0, true);
-    drawText(m_fontSmall, "L / R", centerX, ctrlY + 56, {255, 245, 235, 220}, 0, true);
+    drawText(m_fontSmall, hPlay, centerX, ctrlY + 56, {255, 245, 235, 220}, 0, true);
     m_hitBoxes.push_back({playRc, TouchAction::TogglePlayPause, 0});
 
-    drawCtrlBtn(centerX + 138, ctrlY + 38, 108, 76, "15 >>", "SR",
+    drawCtrlBtn(centerX + 138, ctrlY + 38, 108, 76, "15 >>", hFf.c_str(),
                 state.scrubbing_ff ? theme : SDL_Color{40, 46, 62, 255}, TouchAction::FastForward15);
-    drawCtrlBtn(centerX + 260, ctrlY + 38, 108, 76, ">>|", "A / Rt", {40, 46, 62, 255}, TouchAction::NextTrack);
+    drawCtrlBtn(centerX + 260, ctrlY + 38, 108, 76, ">>|", hNext.c_str(), {40, 46, 62, 255}, TouchAction::NextTrack);
 
     // Up Next Track Preview Box
     const int upY = cardY + 356;
@@ -736,7 +798,13 @@ void UiRenderer::drawBottomBar(const UiState& state) {
 
     std::string legend;
     if (state.modal == UiModal::MainMenu) {
-        legend = "[Stick] Scroll   [A/Rt/Trigger] Select   [B/Dn/+/-] Close Menu";
+        legend = "[Stick] Navigate Groups   [A/Rt/Trigger] Select   [B/Dn/+/-] Close Menu";
+    } else if (state.modal == UiModal::ControlSettings) {
+        legend = "[Stick Up/Dn] Select Button   [A/Rt/Trigger or Stick Lt/Rt] Change Action   [B/Dn/+/-] Back";
+    } else if (state.modal == UiModal::AlarmSettings) {
+        legend = "[Stick Up/Dn] Field   [Stick Lt/Rt] Adjust / Pick Day   [A/Rt/Trigger] Toggle   [SL/SR] +/-5m   [B/Dn/+/-] Back";
+    } else if (state.modal == UiModal::WeatherSettings) {
+        legend = "[Stick Up/Dn] Select   [A/Rt/Trigger] Edit / Toggle   [B/Dn/+/-] Back";
     } else if (state.modal == UiModal::Playlists) {
         legend = "[Stick] Browse   [A/Rt/Trigger] Play   [Y/Lt] Pair NFC   [+/-] Rename   [B/Dn] Close";
     } else if (state.modal == UiModal::PairNfc) {
@@ -744,62 +812,428 @@ void UiRenderer::drawBottomBar(const UiState& state) {
     } else if (state.modal == UiModal::ServerQr) {
         legend = "Scan QR Code or open URL in browser to upload MP3s & program cards   [B/Dn/+/-] Close";
     } else if (state.modal == UiModal::CastDevices) {
-        legend = "[Stick] Pick Speaker   [A/Rt/Trigger] Connect   [Y/Lt] Rescan   [X/Up] Dim Screen   [B/Dn/+/-] Close";
+        legend = "[Stick] Pick Speaker   [A/Rt/Trigger] Connect   [Y/Lt] Rescan   [X/Up] Clock Mode   [B/Dn/+/-] Close";
+    } else if (state.modal == UiModal::SyncSwitch) {
+        legend = "[Stick] Pick Switch   [A/Rt/Trigger] Start Sync   [X/Up] Merge/Mirror   [Y/Lt] Rescan   [+/-] Type IP   [B/Dn] Back";
     } else {
-        legend = "[L/ZL/R/ZR] Play/Pause   [X/B or Up/Dn] Volume   [Y/A or Lt/Rt] Prev/Next   [SL/SR] -/+15s (Hold Scrub)   [+/-] Menu";
+        legend = "[Triggers] Play   [Stick Click] Clock/Dim   [Face Up/Dn] Vol   [Face Lt/Rt] Track   [SL/SR] Scrub   [+/-] Menu";
     }
     drawText(m_fontSmall, legend, kScreenW / 2, kScreenH - 37, {188, 198, 220, 255}, kScreenW - 40, true);
 }
 
 void UiRenderer::drawMainMenuModal(const UiState& state) {
-    boxRGBA(m_renderer, 0, 0, kScreenW, kScreenH, 8, 10, 16, 210);
-    const int mw = 640, mh = 564;
-    const int mx = (kScreenW - mw) / 2, my = (kScreenH - mh) / 2 - 14;
+    boxRGBA(m_renderer, 0, 0, kScreenW, kScreenH, 8, 10, 16, 215);
+    const int mw = 1040, mh = 576;
+    const int mx = (kScreenW - mw) / 2, my = 44;
 
     drawRoundedPanel(m_renderer, mx, my, mw, mh, 26, {28, 33, 46, 255});
     drawRoundedOutline(m_renderer, mx, my, mw, mh, 26, {255, 112, 67, 255});
 
-    drawText(m_fontHeading, "YotoSwitch Menu", mx + 28, my + 20, {255, 252, 246, 255});
+    drawText(m_fontHeading, "YotoSwitch Menu", mx + 28, my + 14, {255, 252, 246, 255});
 
-    SDL_Rect closeBtn{mx + mw - 122, my + 16, 96, 38};
+    SDL_Rect closeBtn{mx + mw - 122, my + 12, 96, 36};
     drawRoundedPanel(m_renderer, closeBtn.x, closeBtn.y, closeBtn.w, closeBtn.h, 12, {56, 64, 84, 255});
-    drawText(m_fontSmall, "Close", closeBtn.x + closeBtn.w / 2, closeBtn.y + 8, {240, 244, 252, 255}, 0, true);
+    drawText(m_fontSmall, "Close", closeBtn.x + closeBtn.w / 2, closeBtn.y + 7, {240, 244, 252, 255}, 0, true);
     m_hitBoxes.push_back({closeBtn, TouchAction::CloseModal, 0});
 
     const char* repName = (state.repeat_mode == RepeatMode::Off) ? "Off"
-                        : (state.repeat_mode == RepeatMode::Playlist) ? "Playlist" : "Single Track";
+                        : (state.repeat_mode == RepeatMode::Playlist) ? "Playlist" : "Single";
     std::string castSub = state.cast.connected
-        ? ("Casting to " + state.cast.device_name)
-        : (state.cast.connecting ? "Connecting..." : "Switch Speakers");
+        ? state.cast.device_name
+        : (state.cast.connecting ? "Connecting..." : "Switch");
 
-    struct MenuItem {
+    std::string alarmSub = state.alarm.enabled
+        ? ("ON " + formatAlarmTime12h(state.alarm.hour24, state.alarm.minute))
+        : "Off";
+
+    std::string weatherSub = "Set Zip";
+    if (state.weather.valid) {
+        char wbuf[48];
+        std::snprintf(wbuf, sizeof(wbuf), "%.0f°%s • %s",
+                      state.weather.temp, state.weather.use_celsius ? "C" : "F",
+                      state.weather_config.zip_code.c_str());
+        weatherSub = wbuf;
+    } else if (!state.weather_config.zip_code.empty()) {
+        weatherSub = state.weather_config.zip_code;
+    }
+
+    const int colW = 484;
+    const int leftX = mx + 24;
+    const int rightX = leftX + colW + 24;
+
+    drawText(m_fontSmall, "MUSIC & AUDIO", leftX + 6, my + 66, {255, 171, 145, 255});
+    drawText(m_fontSmall, "NFC & SHARING", leftX + 6, my + 322, {165, 214, 167, 255});
+    drawText(m_fontSmall, "CLOCK & BEDSIDE", rightX + 6, my + 66, {129, 212, 250, 255});
+    drawText(m_fontSmall, "SYSTEM", rightX + 6, my + 322, {244, 143, 177, 255});
+
+    struct GroupedItem {
+        int index;
+        int x;
+        int y;
         std::string title;
         std::string badge;
         SDL_Color accent;
     };
-    std::vector<MenuItem> items = {
-        {"Playlists & Tracks", std::to_string(state.playlists.size()) + " lists", {255, 112, 67, 255}},
-        {"Cast to Google Home", castSub, {41, 182, 246, 255}},
-        {"Pair NFC Card (NTAG215)", std::to_string(state.cards.size()) + " linked", {102, 187, 106, 255}},
-        {"Web Upload & QR Code", state.server_url, {255, 183, 77, 255}},
-        {"Dim Screen / Night Mode", "Tap to wake", {171, 71, 188, 255}},
-        {"Repeat Mode", repName, {92, 107, 192, 255}},
-        {"Shuffle Playback", state.shuffle ? "On" : "Off", {38, 166, 154, 255}},
-        {"Exit YotoSwitch", "Save & Quit", {229, 57, 53, 255}}
+
+    const int rowStep = 52;
+    const int g1Y = my + 94;
+    const int g2Y = my + 350;
+
+    std::vector<GroupedItem> items = {
+        {0,  leftX,  g1Y + 0 * rowStep, "Playlists & Tracks",     std::to_string(state.playlists.size()) + " lists", {255, 112, 67, 255}},
+        {1,  leftX,  g1Y + 1 * rowStep, "Cast to Google Home",    castSub,                                           {41, 182, 246, 255}},
+        {2,  leftX,  g1Y + 2 * rowStep, "Repeat Mode",            repName,                                           {92, 107, 192, 255}},
+        {3,  leftX,  g1Y + 3 * rowStep, "Shuffle Playback",       state.shuffle ? "On" : "Off",                      {38, 166, 154, 255}},
+        {4,  leftX,  g2Y + 0 * rowStep, "Pair NFC Card",          std::to_string(state.cards.size()) + " linked",    {102, 187, 106, 255}},
+        {5,  leftX,  g2Y + 1 * rowStep, "Sync From Switch",       state.sync.syncing ? "Syncing..." : "Wi-Fi Share", {76, 175, 80, 255}},
+        {6,  leftX,  g2Y + 2 * rowStep, "Web Upload & QR",        state.server_ip.empty() ? "Offline" : state.server_ip, {255, 183, 77, 255}},
+        {7,  rightX, g1Y + 0 * rowStep, "Standby Clock / Dim",    "Stick Click",                                     {171, 71, 188, 255}},
+        {8,  rightX, g1Y + 1 * rowStep, "Alarm Clock",            alarmSub,                                          {255, 167, 38, 255}},
+        {9,  rightX, g1Y + 2 * rowStep, "Weather & Zip Code",     weatherSub,                                        {38, 198, 218, 255}},
+        {10, rightX, g2Y + 0 * rowStep, "Joy-Con Controls",       "Customize",                                       {236, 64, 122, 255}},
+        {11, rightX, g2Y + 1 * rowStep, "Exit YotoSwitch",        "Save & Quit",                                     {229, 57, 53, 255}}
     };
 
-    for (int i = 0; i < static_cast<int>(items.size()); ++i) {
-        bool sel = (i == state.main_menu_cursor);
-        SDL_Rect rc{mx + 24, my + 74 + i * 58, mw - 48, 50};
-        drawRoundedPanel(m_renderer, rc.x, rc.y, rc.w, rc.h, 14,
+    for (const auto& item : items) {
+        bool sel = (item.index == state.main_menu_cursor);
+        SDL_Rect rc{item.x, item.y, colW, 44};
+        drawRoundedPanel(m_renderer, rc.x, rc.y, rc.w, rc.h, 12,
                          sel ? SDL_Color{52, 62, 86, 255} : SDL_Color{34, 40, 54, 255});
         if (sel) {
-            drawRoundedOutline(m_renderer, rc.x, rc.y, rc.w, rc.h, 14, items[i].accent);
+            drawRoundedOutline(m_renderer, rc.x, rc.y, rc.w, rc.h, 12, item.accent);
         }
-        drawRoundedPanel(m_renderer, rc.x + 10, rc.y + 10, 10, rc.h - 20, 5, items[i].accent);
-        drawText(m_fontBody, items[i].title, rc.x + 32, rc.y + 12, {252, 250, 246, 255}, 320);
-        drawText(m_fontSmall, items[i].badge, rc.x + rc.w - 220, rc.y + 14, {168, 180, 204, 255}, 205);
-        m_hitBoxes.push_back({rc, TouchAction::SelectMainMenuIndex, i});
+        drawRoundedPanel(m_renderer, rc.x + 8, rc.y + 8, 8, rc.h - 16, 4, item.accent);
+        drawText(m_fontBody, item.title, rc.x + 24, rc.y + 9, {252, 250, 246, 255}, 270);
+        drawText(m_fontSmall, item.badge, rc.x + rc.w - 178, rc.y + 11, {168, 180, 204, 255}, 168);
+        m_hitBoxes.push_back({rc, TouchAction::SelectMainMenuIndex, item.index});
+    }
+}
+
+void UiRenderer::drawAlarmModal(const UiState& state) {
+    boxRGBA(m_renderer, 0, 0, kScreenW, kScreenH, 8, 10, 16, 215);
+    const int mw = 860, mh = 590;
+    const int mx = (kScreenW - mw) / 2, my = 38;
+
+    drawRoundedPanel(m_renderer, mx, my, mw, mh, 26, {28, 33, 46, 255});
+    drawRoundedOutline(m_renderer, mx, my, mw, mh, 26, {255, 167, 38, 255});
+
+    drawText(m_fontHeading, "Wake-Up Alarm Clock", mx + 28, my + 16, {255, 252, 246, 255});
+
+    std::string summary = state.alarm.enabled
+        ? ("Armed: " + formatAlarmTime12h(state.alarm.hour24, state.alarm.minute) +
+           "  •  " + formatAlarmSchedule(state.alarm) +
+           "  •  " + std::to_string(static_cast<int>(std::round(state.alarm.volume * 100.0f))) + "% Vol")
+        : "Alarm is currently OFF";
+    drawText(m_fontSmall, summary, mx + 28, my + 52,
+             state.alarm.enabled ? SDL_Color{255, 213, 79, 255} : SDL_Color{160, 172, 196, 255}, mw - 160);
+
+    SDL_Rect closeBtn{mx + mw - 118, my + 16, 92, 38};
+    drawRoundedPanel(m_renderer, closeBtn.x, closeBtn.y, closeBtn.w, closeBtn.h, 12, {56, 64, 84, 255});
+    drawText(m_fontSmall, "Back", closeBtn.x + closeBtn.w / 2, closeBtn.y + 8, {240, 244, 252, 255}, 0, true);
+    m_hitBoxes.push_back({closeBtn, TouchAction::CloseModal, 0});
+
+    int h12 = state.alarm.hour24 % 12;
+    if (h12 == 0) h12 = 12;
+    std::string hourStr = std::to_string(h12) + (state.alarm.hour24 >= 12 ? " PM" : " AM");
+    char minBuf[16];
+    std::snprintf(minBuf, sizeof(minBuf), ":%02d", state.alarm.minute);
+
+    std::string plName = "(Current / First Playlist)";
+    for (const auto& pl : state.playlists) {
+        if (pl.id == state.alarm.playlist_id) {
+            plName = pl.name;
+            break;
+        }
+    }
+    std::string volStr = std::to_string(static_cast<int>(std::round(state.alarm.volume * 100.0f))) + "%";
+
+    struct AlarmRow {
+        const char* label;
+        std::string value;
+        bool isDays = false;
+        bool isAction = false;
+    };
+    std::vector<AlarmRow> rows = {
+        {"Alarm Enabled",    state.alarm.enabled ? "ON" : "OFF", false, false},
+        {"Wake-Up Hour",     hourStr, false, false},
+        {"Wake-Up Minute",   minBuf, false, false},
+        {"Repeat Schedule",  formatAlarmSchedule(state.alarm), false, false},
+        {"Repeat Days",      "", true, false},
+        {"Wake-Up Playlist", plName, false, false},
+        {"Alarm Volume",     volStr, false, false},
+        {"Test Alarm Now",   "Play wake-up playlist at alarm volume", false, true}
+    };
+
+    static const char* kDayLabels[7] = {"Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"};
+
+    for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
+        bool sel = (i == state.alarm_cursor);
+        SDL_Rect rc{mx + 24, my + 86 + i * 60, mw - 48, 52};
+        drawRoundedPanel(m_renderer, rc.x, rc.y, rc.w, rc.h, 13,
+                         sel ? SDL_Color{52, 62, 86, 255} : SDL_Color{34, 40, 54, 255});
+        if (sel) {
+            drawRoundedOutline(m_renderer, rc.x, rc.y, rc.w, rc.h, 13, {255, 167, 38, 255});
+        }
+
+        drawText(m_fontBody, rows[i].label, rc.x + 18, rc.y + 13,
+                 rows[i].isAction ? SDL_Color{129, 212, 250, 255} : SDL_Color{250, 248, 244, 255}, 320);
+
+        if (rows[i].isDays) {
+            const int pillW = 54, pillGap = 8;
+            const int totalW = 7 * pillW + 6 * pillGap;
+            const int startX = rc.x + rc.w - totalW - 14;
+            for (int d = 0; d < 7; ++d) {
+                bool dayOn = state.alarm.repeat && ((state.alarm.days_mask & (1u << d)) != 0);
+                bool dayFocused = sel && (state.alarm_day_cursor == d);
+                SDL_Rect drc{startX + d * (pillW + pillGap), rc.y + 8, pillW, 36};
+                SDL_Color bg = dayOn ? SDL_Color{255, 152, 0, 255} : SDL_Color{26, 30, 42, 255};
+                drawRoundedPanel(m_renderer, drc.x, drc.y, drc.w, drc.h, 10, bg);
+                if (dayFocused) {
+                    drawRoundedOutline(m_renderer, drc.x, drc.y, drc.w, drc.h, 10, {255, 255, 255, 255});
+                }
+                drawText(m_fontSmall, kDayLabels[d], drc.x + drc.w / 2, drc.y + 7,
+                         dayOn ? SDL_Color{18, 22, 30, 255} : SDL_Color{160, 172, 196, 255}, 0, true);
+                m_hitBoxes.push_back({drc, TouchAction::AlarmToggleDay, d});
+            }
+        } else {
+            std::string valStr = rows[i].isAction ? rows[i].value : ("<  " + rows[i].value + "  >");
+            SDL_Color pillBg = (i == 0 && state.alarm.enabled)
+                ? SDL_Color{46, 125, 76, 255}
+                : (sel ? SDL_Color{68, 52, 36, 255} : SDL_Color{26, 30, 42, 255});
+            SDL_Color valCol = (i == 0 && state.alarm.enabled)
+                ? SDL_Color{255, 255, 255, 255}
+                : (rows[i].isAction ? SDL_Color{255, 213, 79, 255} : SDL_Color{129, 212, 250, 255});
+            drawRoundedPanel(m_renderer, rc.x + rc.w - 384, rc.y + 8, 370, 36, 10, pillBg);
+            drawText(m_fontSmall, valStr, rc.x + rc.w - 199, rc.y + 14, valCol, 350, true);
+            m_hitBoxes.push_back({rc, TouchAction::AlarmRowAction, i});
+        }
+    }
+}
+
+void UiRenderer::drawWeatherModal(const UiState& state) {
+    boxRGBA(m_renderer, 0, 0, kScreenW, kScreenH, 8, 10, 16, 215);
+    const int mw = 780, mh = 490;
+    const int mx = (kScreenW - mw) / 2, my = 86;
+
+    drawRoundedPanel(m_renderer, mx, my, mw, mh, 26, {28, 33, 46, 255});
+    drawRoundedOutline(m_renderer, mx, my, mw, mh, 26, {38, 198, 218, 255});
+
+    drawText(m_fontHeading, "Weather Settings (Open-Meteo)", mx + 28, my + 18, {255, 252, 246, 255});
+
+    SDL_Rect closeBtn{mx + mw - 118, my + 16, 92, 38};
+    drawRoundedPanel(m_renderer, closeBtn.x, closeBtn.y, closeBtn.w, closeBtn.h, 12, {56, 64, 84, 255});
+    drawText(m_fontSmall, "Back", closeBtn.x + closeBtn.w / 2, closeBtn.y + 8, {240, 244, 252, 255}, 0, true);
+    m_hitBoxes.push_back({closeBtn, TouchAction::CloseModal, 0});
+
+    drawRoundedPanel(m_renderer, mx + 24, my + 72, mw - 48, 114, 16, {22, 26, 36, 255});
+    if (state.weather.valid) {
+        std::string loc = state.weather.location_name.empty() ? state.weather_config.zip_code : state.weather.location_name;
+        drawText(m_fontSmall, loc, mx + 44, my + 84, {129, 212, 250, 255}, mw - 96);
+        char bigBuf[96];
+        std::snprintf(bigBuf, sizeof(bigBuf), "%.0f°%s  •  %s",
+                      state.weather.temp, state.weather.use_celsius ? "C" : "F",
+                      state.weather.condition_text.c_str());
+        drawText(m_fontTitle, bigBuf, mx + 44, my + 108, {255, 248, 236, 255}, mw - 96);
+        char hlBuf[96];
+        std::snprintf(hlBuf, sizeof(hlBuf), "High %.0f°   •   Low %.0f°   •   %s",
+                      state.weather.temp_high, state.weather.temp_low, state.weather.status_message.c_str());
+        drawText(m_fontSmall, hlBuf, mx + 44, my + 154, {168, 180, 204, 255}, mw - 96);
+    } else {
+        drawText(m_fontBody, state.weather_config.zip_code.empty()
+                 ? "Enter a Zip Code (or city) to show live weather on the Clock screen"
+                 : ("Location: " + state.weather_config.zip_code),
+                 mx + 44, my + 98, {230, 236, 248, 255}, mw - 96);
+        drawText(m_fontSmall, state.weather.status_message.empty() ? "Powered by Open-Meteo (free, no API key needed)" : state.weather.status_message,
+                 mx + 44, my + 136, {148, 162, 188, 255}, mw - 96);
+    }
+
+    struct WRow {
+        const char* label;
+        std::string value;
+    };
+    std::vector<WRow> rows = {
+        {"Zip Code or City",     state.weather_config.zip_code.empty() ? "Not set (Press to enter)" : state.weather_config.zip_code},
+        {"Temperature Units",    state.weather_config.use_celsius ? "Celsius (°C)" : "Fahrenheit (°F)"},
+        {"Refresh Weather Now",  state.weather.fetching ? "Updating..." : "Fetch latest from Open-Meteo"},
+        {"Clear Weather Zip",    "Hide weather on Standby Clock"}
+    };
+
+    for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
+        bool sel = (i == state.weather_cursor);
+        SDL_Rect rc{mx + 24, my + 208 + i * 64, mw - 48, 54};
+        drawRoundedPanel(m_renderer, rc.x, rc.y, rc.w, rc.h, 13,
+                         sel ? SDL_Color{52, 62, 86, 255} : SDL_Color{34, 40, 54, 255});
+        if (sel) {
+            drawRoundedOutline(m_renderer, rc.x, rc.y, rc.w, rc.h, 13, {38, 198, 218, 255});
+        }
+        drawText(m_fontBody, rows[i].label, rc.x + 18, rc.y + 14, {250, 248, 244, 255}, 300);
+        drawRoundedPanel(m_renderer, rc.x + rc.w - 354, rc.y + 9, 340, 36, 10,
+                         sel ? SDL_Color{32, 66, 80, 255} : SDL_Color{26, 30, 42, 255});
+        drawText(m_fontSmall, rows[i].value, rc.x + rc.w - 184, rc.y + 15, {129, 212, 250, 255}, 320, true);
+        m_hitBoxes.push_back({rc, TouchAction::WeatherRowAction, i});
+    }
+}
+
+void UiRenderer::drawControlSettingsModal(const UiState& state) {
+    boxRGBA(m_renderer, 0, 0, kScreenW, kScreenH, 8, 10, 16, 215);
+    const int mw = 820, mh = 576;
+    const int mx = (kScreenW - mw) / 2, my = 50;
+
+    drawRoundedPanel(m_renderer, mx, my, mw, mh, 26, {28, 33, 46, 255});
+    drawRoundedOutline(m_renderer, mx, my, mw, mh, 26, {236, 64, 122, 255});
+
+    drawText(m_fontHeading, "Customize Joy-Con Controls", mx + 28, my + 18, {255, 252, 246, 255});
+    drawText(m_fontSmall, "Applies identically to Left & Right Joy-Con on the playback screen (saved automatically)",
+             mx + 28, my + 54, {168, 180, 204, 255}, mw - 170);
+
+    SDL_Rect closeBtn{mx + mw - 118, my + 18, 92, 38};
+    drawRoundedPanel(m_renderer, closeBtn.x, closeBtn.y, closeBtn.w, closeBtn.h, 12, {56, 64, 84, 255});
+    drawText(m_fontSmall, "Done", closeBtn.x + closeBtn.w / 2, closeBtn.y + 8, {240, 244, 252, 255}, 0, true);
+    m_hitBoxes.push_back({closeBtn, TouchAction::CloseModal, 0});
+
+    struct CtrlRow {
+        const char* buttonLabel;
+        std::string actionLabel;
+        bool isReset;
+    };
+    const auto& c = state.controls;
+    std::vector<CtrlRow> rows = {
+        {"Top Triggers (L / ZL / R / ZR)", controlActionName(c.triggers), false},
+        {"Stick Click (L3 / R3)",          controlActionName(c.stickClick), false},
+        {"Face Up (D-Pad Up / X)",         controlActionName(c.faceUp), false},
+        {"Face Down (D-Pad Down / B)",     controlActionName(c.faceDown), false},
+        {"Face Right (D-Pad Right / A)",   controlActionName(c.faceRight), false},
+        {"Face Left (D-Pad Left / Y)",     controlActionName(c.faceLeft), false},
+        {"Rail SL (Side Bumper)",          controlActionName(c.railSL), false},
+        {"Rail SR (Side Bumper)",          controlActionName(c.railSR), false},
+        {"Analog Stick Tilt",              stickPlaybackModeName(c.stickTilt), false},
+        {"Reset All Controls to Defaults", "Restore kid-friendly defaults", true}
+    };
+
+    const int totalRows = static_cast<int>(rows.size());
+    const int maxVisible = 8;
+    int offset = std::max(0, state.control_settings_cursor - (maxVisible - 2));
+    if (offset + maxVisible > totalRows) offset = std::max(0, totalRows - maxVisible);
+
+    for (int i = 0; i < maxVisible && (offset + i) < totalRows; ++i) {
+        int idx = offset + i;
+        bool sel = (idx == state.control_settings_cursor);
+        SDL_Rect rc{mx + 24, my + 88 + i * 58, mw - 48, 50};
+        drawRoundedPanel(m_renderer, rc.x, rc.y, rc.w, rc.h, 13,
+                         sel ? SDL_Color{52, 62, 86, 255} : SDL_Color{34, 40, 54, 255});
+        if (sel) {
+            drawRoundedOutline(m_renderer, rc.x, rc.y, rc.w, rc.h, 13,
+                               rows[idx].isReset ? SDL_Color{255, 112, 67, 255} : SDL_Color{236, 64, 122, 255});
+        }
+
+        drawText(m_fontBody, rows[idx].buttonLabel, rc.x + 18, rc.y + 12,
+                 rows[idx].isReset ? SDL_Color{255, 171, 145, 255} : SDL_Color{250, 248, 244, 255}, 410);
+
+        std::string valStr = rows[idx].isReset ? rows[idx].actionLabel : ("<  " + rows[idx].actionLabel + "  >");
+        drawRoundedPanel(m_renderer, rc.x + rc.w - 308, rc.y + 7, 294, 36, 10,
+                         sel ? SDL_Color{72, 46, 70, 255} : SDL_Color{26, 30, 42, 255});
+        drawText(m_fontSmall, valStr, rc.x + rc.w - 161, rc.y + 13,
+                 rows[idx].isReset ? SDL_Color{255, 183, 77, 255} : SDL_Color{129, 212, 250, 255}, 276, true);
+        m_hitBoxes.push_back({rc, TouchAction::CycleControlSettingIndex, idx});
+    }
+}
+
+void UiRenderer::drawSyncModal(const UiState& state) {
+    boxRGBA(m_renderer, 0, 0, kScreenW, kScreenH, 8, 10, 16, 215);
+    const int mw = 840, mh = 550;
+    const int mx = (kScreenW - mw) / 2, my = 56;
+
+    drawRoundedPanel(m_renderer, mx, my, mw, mh, 26, {28, 33, 46, 255});
+    drawRoundedOutline(m_renderer, mx, my, mw, mh, 26, {102, 187, 106, 255});
+
+    drawText(m_fontHeading, "Sync From Another Switch", mx + 28, my + 20, {255, 252, 246, 255});
+    drawText(m_fontSmall, "Copies playlists, MP3s, covers & NFC card mappings over Wi-Fi (this Switch: " + state.server_ip + ")",
+             mx + 28, my + 56, {168, 180, 204, 255}, mw - 56);
+
+    // Top control buttons: Mode toggle, Rescan, Type IP, Back
+    SDL_Rect modeBtn{mx + 28, my + 90, 244, 38};
+    bool isMirror = (state.sync_selected_mode == SyncMode::Mirror);
+    drawRoundedPanel(m_renderer, modeBtn.x, modeBtn.y, modeBtn.w, modeBtn.h, 12,
+                     isMirror ? SDL_Color{180, 82, 48, 255} : SDL_Color{46, 125, 76, 255});
+    drawText(m_fontSmall, isMirror ? "Mode: Exact Mirror [X]" : "Mode: Smart Merge [X]",
+             modeBtn.x + modeBtn.w / 2, modeBtn.y + 8, {255, 255, 255, 255}, 0, true);
+    m_hitBoxes.push_back({modeBtn, TouchAction::ToggleSyncMode, 0});
+
+    SDL_Rect scanBtn{mx + 284, my + 90, 146, 38};
+    drawRoundedPanel(m_renderer, scanBtn.x, scanBtn.y, scanBtn.w, scanBtn.h, 12, {30, 136, 229, 255});
+    drawText(m_fontSmall, state.sync.scanning ? "Scanning..." : "Rescan [Y]",
+             scanBtn.x + scanBtn.w / 2, scanBtn.y + 8, {255, 255, 255, 255}, 0, true);
+    m_hitBoxes.push_back({scanBtn, TouchAction::RescanSyncPeers, 0});
+
+    SDL_Rect ipBtn{mx + 442, my + 90, 152, 38};
+    drawRoundedPanel(m_renderer, ipBtn.x, ipBtn.y, ipBtn.w, ipBtn.h, 12, {68, 76, 98, 255});
+    drawText(m_fontSmall, "Type IP [+/-]", ipBtn.x + ipBtn.w / 2, ipBtn.y + 8, {240, 244, 252, 255}, 0, true);
+    m_hitBoxes.push_back({ipBtn, TouchAction::EnterSyncIpKeyboard, 0});
+
+    SDL_Rect backBtn{mx + mw - 118, my + 90, 90, 38};
+    drawRoundedPanel(m_renderer, backBtn.x, backBtn.y, backBtn.w, backBtn.h, 12, {56, 64, 84, 255});
+    drawText(m_fontSmall, "Back", backBtn.x + backBtn.w / 2, backBtn.y + 8, {240, 244, 252, 255}, 0, true);
+    m_hitBoxes.push_back({backBtn, TouchAction::CloseModal, 0});
+
+    // Live sync progress panel (when active or finished)
+    if (state.sync.syncing || state.sync.succeeded || state.sync.failed) {
+        const int py = my + 144;
+        drawRoundedPanel(m_renderer, mx + 28, py, mw - 56, 114, 16, {22, 26, 36, 255});
+        SDL_Color stCol = state.sync.failed ? SDL_Color{239, 83, 80, 255}
+                        : (state.sync.succeeded ? SDL_Color{102, 187, 106, 255} : SDL_Color{129, 212, 250, 255});
+        drawText(m_fontBody, state.sync.status_message, mx + 44, py + 12, stCol, mw - 180);
+
+        int pct = (state.sync.total_items > 0)
+            ? std::clamp((state.sync.completed_items * 100) / state.sync.total_items, 0, 100)
+            : 0;
+        drawRoundedPanel(m_renderer, mx + 44, py + 52, mw - 88, 16, 8, {42, 48, 64, 255});
+        int fillW = std::max(14, ((mw - 88) * pct) / 100);
+        drawRoundedPanel(m_renderer, mx + 44, py + 52, fillW, 16, 8, stCol);
+
+        std::string sub = "Playlists: " + std::to_string(state.sync.playlists_synced) +
+                          "   New MP3s: " + std::to_string(state.sync.tracks_downloaded) +
+                          "   Skipped: " + std::to_string(state.sync.tracks_skipped) +
+                          "   NFC Cards: " + std::to_string(state.sync.cards_synced);
+        drawText(m_fontSmall, sub, mx + 44, py + 78, {180, 192, 214, 255}, mw - 180);
+
+        if (state.sync.syncing) {
+            SDL_Rect cancelBtn{mx + mw - 144, py + 12, 100, 34};
+            drawRoundedPanel(m_renderer, cancelBtn.x, cancelBtn.y, cancelBtn.w, cancelBtn.h, 10, {211, 47, 47, 255});
+            drawText(m_fontSmall, "Cancel", cancelBtn.x + cancelBtn.w / 2, cancelBtn.y + 6, {255, 255, 255, 255}, 0, true);
+            m_hitBoxes.push_back({cancelBtn, TouchAction::CancelSync, 0});
+        }
+    }
+
+    // Discovered / Saved Peer Switch List
+    const int listY = (state.sync.syncing || state.sync.succeeded || state.sync.failed) ? (my + 274) : (my + 148);
+    const int maxRows = (state.sync.syncing || state.sync.succeeded || state.sync.failed) ? 4 : 6;
+    if (state.sync_peers.empty()) {
+        drawText(m_fontBody,
+                 state.sync.scanning
+                     ? "Searching Wi-Fi for another Switch running YotoSwitch..."
+                     : "No other Switches found yet.",
+                 kScreenW / 2, listY + 46, {190, 200, 222, 255}, mw - 80, true);
+        drawText(m_fontSmall,
+                 "Open YotoSwitch on the other Switch, then press [Y] Rescan or [+/-] Type IP.",
+                 kScreenW / 2, listY + 86, {140, 152, 178, 255}, mw - 80, true);
+    } else {
+        for (int i = 0; i < maxRows && i < static_cast<int>(state.sync_peers.size()); ++i) {
+            const auto& p = state.sync_peers[i];
+            bool sel = (i == state.sync_cursor);
+            SDL_Rect rc{mx + 28, listY + i * 64, mw - 56, 56};
+            drawRoundedPanel(m_renderer, rc.x, rc.y, rc.w, rc.h, 14,
+                             sel ? SDL_Color{50, 62, 86, 255} : SDL_Color{34, 40, 54, 255});
+            if (sel) drawRoundedOutline(m_renderer, rc.x, rc.y, rc.w, rc.h, 14, {102, 187, 106, 255});
+            drawText(m_fontBody, "YotoSwitch @ " + p.ip + ":" + std::to_string(p.port),
+                     rc.x + 18, rc.y + 6, {252, 250, 246, 255}, rc.w - 170);
+            std::string det = (p.saved && p.playlist_count == 0)
+                ? "Last synced Switch (press A to sync)"
+                : (std::to_string(p.playlist_count) + " playlists  •  " + std::to_string(p.card_count) + " NFC cards");
+            drawText(m_fontSmall, det, rc.x + 18, rc.y + 32, {162, 174, 198, 255}, rc.w - 170);
+            drawRoundedPanel(m_renderer, rc.x + rc.w - 126, rc.y + 11, 110, 34, 12, {56, 179, 108, 255});
+            drawText(m_fontSmall, "Sync Now", rc.x + rc.w - 71, rc.y + 17, {255, 255, 255, 255}, 0, true);
+            m_hitBoxes.push_back({rc, TouchAction::SelectSyncPeerIndex, i});
+        }
     }
 }
 
@@ -995,7 +1429,7 @@ void UiRenderer::drawCastModal(const UiState& state) {
 
     SDL_Rect dimBtn{mx + mw - 250, my + 18, 136, 38};
     drawRoundedPanel(m_renderer, dimBtn.x, dimBtn.y, dimBtn.w, dimBtn.h, 12, {68, 56, 98, 255});
-    drawText(m_fontSmall, "Dim Screen [X]", dimBtn.x + dimBtn.w / 2, dimBtn.y + 8, {240, 232, 255, 255}, 0, true);
+    drawText(m_fontSmall, "Clock Mode [X]", dimBtn.x + dimBtn.w / 2, dimBtn.y + 8, {240, 232, 255, 255}, 0, true);
     m_hitBoxes.push_back({dimBtn, TouchAction::ToggleScreenDim, 0});
 
     SDL_Rect closeBtn{mx + mw - 104, my + 18, 80, 38};
@@ -1063,17 +1497,113 @@ void UiRenderer::drawCastModal(const UiState& state) {
     }
 }
 
-void UiRenderer::drawDimmedOverlay(const UiState& state) {
-    boxRGBA(m_renderer, 0, 0, kScreenW, kScreenH, 2, 3, 6, 250);
-    time_t now = time(nullptr);
-    struct tm* lt = localtime(&now);
-    char clockBuf[16] = "--:--";
-    if (lt) std::snprintf(clockBuf, sizeof(clockBuf), "%02d:%02d", lt->tm_hour, lt->tm_min);
-    drawText(m_fontHuge, clockBuf, kScreenW / 2, kScreenH / 2 - 54, {68, 74, 92, 255}, 0, true);
-    std::string sub = state.cast.connected
-        ? ("Casting to " + state.cast.device_name + "  •  Press any button or tap to wake")
-        : "Screen Dimmed  •  Press any button, tap screen, or tap NFC card to wake";
-    drawText(m_fontSmall, sub, kScreenW / 2, kScreenH / 2 + 18, {56, 62, 78, 255}, kScreenW - 80, true);
+void UiRenderer::drawClockScreen(const UiState& state, bool dimmed) {
+    // Full-screen Yoto-style standby clock:
+    //   Clock mode (1st click): bright warm near-screen-size clock + small Now Playing text + subtle battery
+    //   Dimmed mode (2nd click): same huge near-screen-size clock in ultra-dim night colors on pure black
+    if (dimmed) {
+        SDL_SetRenderDrawColor(m_renderer, 0, 0, 0, 255);
+        SDL_RenderClear(m_renderer);
+    } else {
+        SDL_SetRenderDrawColor(m_renderer, 16, 19, 28, 255);
+        SDL_RenderClear(m_renderer);
+    }
+
+    std::string timeDigits, ampm;
+    getClock12HourParts(timeDigits, ampm);
+
+    TTF_Font* bigFont = m_fontClockGiant ? m_fontClockGiant : m_fontHuge;
+    TTF_Font* apFont  = m_fontClockAmPm  ? m_fontClockAmPm  : m_fontTitle;
+
+    int digW = 0, digH = 0, apW = 0, apH = 0;
+    if (bigFont) TTF_SizeUTF8(bigFont, timeDigits.c_str(), &digW, &digH);
+    if (apFont && !ampm.empty()) TTF_SizeUTF8(apFont, ampm.c_str(), &apW, &apH);
+
+    const int gap = ampm.empty() ? 0 : 22;
+    const int totalW = digW + gap + apW;
+    const int startX = (kScreenW - totalW) / 2;
+    const int digitsY = 74;
+    const int apY = digitsY + digH - apH - 40;
+
+    SDL_Color digitCol   = dimmed ? SDL_Color{52, 58, 72, 255}  : SDL_Color{255, 248, 236, 255};
+    SDL_Color ampmCol    = dimmed ? SDL_Color{40, 46, 58, 255}  : SDL_Color{255, 183, 77, 255};
+    SDL_Color dateCol    = dimmed ? SDL_Color{44, 50, 62, 255}  : SDL_Color{220, 228, 244, 255};
+    SDL_Color weatherCol = dimmed ? SDL_Color{38, 44, 56, 255}  : SDL_Color{129, 212, 250, 255};
+
+    drawText(bigFont, timeDigits, startX, digitsY, digitCol);
+    if (!ampm.empty()) {
+        drawText(apFont, ampm, startX + digW + gap, apY, ampmCol);
+    }
+
+    // Date line right below the giant clock
+    std::string dateStr = formatDateLong();
+    int infoY = digitsY + digH + 6;
+    if (infoY < 410) infoY = 418;
+    if (infoY > 440) infoY = 440;
+    if (!dateStr.empty()) {
+        drawText(m_fontTitle, dateStr, kScreenW / 2, infoY, dateCol, kScreenW - 80, true);
+    }
+
+    // Weather line (Open-Meteo) right beneath the date
+    if (state.weather.valid) {
+        char wbuf[160];
+        const char* u = state.weather.use_celsius ? "C" : "F";
+        std::snprintf(wbuf, sizeof(wbuf), "%.0f°%s  •  %s   (H: %.0f°  L: %.0f°)",
+                      state.weather.temp, u,
+                      state.weather.condition_text.c_str(),
+                      state.weather.temp_high, state.weather.temp_low);
+        drawText(m_fontHeading, wbuf, kScreenW / 2, infoY + 52, weatherCol, kScreenW - 80, true);
+    }
+
+    // Build small "Now Playing" status line beneath date & weather
+    std::string nowPlaying;
+    const Playlist* activePl = nullptr;
+    for (const auto& pl : state.playlists) {
+        if (pl.id == state.active_playlist_id) {
+            activePl = &pl;
+            break;
+        }
+    }
+    if (activePl && state.active_track_index >= 0 &&
+        state.active_track_index < static_cast<int>(activePl->tracks.size()) &&
+        (state.audio.playing || state.audio.paused)) {
+        const auto& tr = activePl->tracks[state.active_track_index];
+        std::string prefix = state.audio.playing
+            ? (state.cast.connected ? ("Casting to " + state.cast.device_name + "  •  ") : "Now Playing: ")
+            : "Paused: ";
+        nowPlaying = prefix + tr.title;
+        if (!activePl->name.empty()) {
+            nowPlaying += "  (" + activePl->name + ")";
+        }
+    } else if (state.cast.connected) {
+        nowPlaying = "Connected to " + state.cast.device_name;
+    } else {
+        nowPlaying = "Standby  •  Tap an NTAG215 card to play";
+    }
+
+    SDL_Color songCol = dimmed ? SDL_Color{34, 38, 48, 255} : SDL_Color{180, 192, 214, 255};
+    SDL_Color hintCol = dimmed ? SDL_Color{24, 28, 36, 255} : SDL_Color{110, 122, 146, 255};
+
+    drawText(m_fontBody, nowPlaying, kScreenW / 2, kScreenH - 122, songCol, kScreenW - 120, true);
+
+    std::string hint = dimmed
+        ? "Night Dim Mode  •  Click stick, press any button, or tap to wake"
+        : "Click stick again for Night Dim  •  Press any other button to return";
+    drawText(m_fontSmall, hint, kScreenW / 2, kScreenH - 64, hintCol, kScreenW - 80, true);
+
+    // Top-right subtle badges: Armed Alarm + Battery
+    int badgeRight = kScreenW - 26;
+    if (!dimmed && state.battery_percent >= 0) {
+        std::string batStr = "BAT " + std::to_string(state.battery_percent) + "%" +
+                             (state.battery_charging ? "+" : "");
+        drawText(m_fontSmall, batStr, badgeRight - 96, 22, {120, 132, 156, 255});
+        badgeRight -= 114;
+    }
+    if (state.alarm.enabled) {
+        std::string almStr = "ALM " + formatAlarmTime12h(state.alarm.hour24, state.alarm.minute);
+        SDL_Color almCol = dimmed ? SDL_Color{38, 42, 54, 255} : SDL_Color{255, 193, 77, 255};
+        drawText(m_fontSmall, almStr, badgeRight - 140, 22, almCol);
+    }
 }
 
 void UiRenderer::drawToast(const UiState& state) {
@@ -1096,9 +1626,9 @@ void UiRenderer::render(const UiState& state) {
     SDL_SetRenderDrawColor(m_renderer, 20, 24, 34, 255);
     SDL_RenderClear(m_renderer);
 
-    if (state.screen_dimmed) {
+    if (state.screen_mode != ScreenMode::Normal) {
         m_hitBoxes.clear();
-        drawDimmedOverlay(state);
+        drawClockScreen(state, state.screen_mode == ScreenMode::Dimmed);
         SDL_RenderPresent(m_renderer);
         return;
     }
@@ -1110,6 +1640,18 @@ void UiRenderer::render(const UiState& state) {
     if (state.modal == UiModal::MainMenu) {
         m_hitBoxes.clear();
         drawMainMenuModal(state);
+    } else if (state.modal == UiModal::ControlSettings) {
+        m_hitBoxes.clear();
+        drawControlSettingsModal(state);
+    } else if (state.modal == UiModal::SyncSwitch) {
+        m_hitBoxes.clear();
+        drawSyncModal(state);
+    } else if (state.modal == UiModal::AlarmSettings) {
+        m_hitBoxes.clear();
+        drawAlarmModal(state);
+    } else if (state.modal == UiModal::WeatherSettings) {
+        m_hitBoxes.clear();
+        drawWeatherModal(state);
     } else if (state.modal == UiModal::Playlists) {
         m_hitBoxes.clear();
         drawPlaylistsModal(state);

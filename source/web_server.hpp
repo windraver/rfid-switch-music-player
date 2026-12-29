@@ -14,6 +14,8 @@
 #include "cast_client.hpp"
 #include "library.hpp"
 #include "nfc_reader.hpp"
+#include "sync_client.hpp"
+#include "weather_client.hpp"
 
 struct PlayerSnapshot {
     std::string playlist_id;
@@ -40,6 +42,7 @@ struct PlayerSnapshot {
     std::string cast_device_ip;
     std::string cast_status;
     bool screen_dimmed = false;
+    int screen_mode = 0; // 0=Normal, 1=Clock, 2=Dimmed
 };
 
 struct WebServerCallbacks {
@@ -60,13 +63,22 @@ struct WebServerCallbacks {
     std::function<void(const CastDevice& device)> connectCast;
     std::function<void()> disconnectCast;
     std::function<void()> toggleScreenDim;
+    std::function<void()> scanSyncPeers;
+    std::function<void(const std::string& ip, uint16_t port, SyncMode mode)> startSyncFromPeer;
+    std::function<void()> cancelSync;
+    std::function<void(const AlarmConfig& cfg)> setAlarmConfig;
+    std::function<void()> testAlarm;
+    std::function<void(const WeatherConfig& cfg)> setWeatherConfig;
+    std::function<void()> refreshWeather;
+    std::function<WeatherStatus()> getWeatherStatus;
     std::function<void(const std::string& pathPrefix)> beforeDeletePath;
     std::function<void()> onLibraryChanged;
 };
 
 class WebServer {
 public:
-    WebServer(Library& library, NfcReader& nfcReader, CastClient& castClient, WebServerCallbacks callbacks);
+    WebServer(Library& library, NfcReader& nfcReader, CastClient& castClient,
+              SyncClient& syncClient, WebServerCallbacks callbacks);
     ~WebServer();
 
     bool start(uint16_t port = 8080);
@@ -98,6 +110,7 @@ private:
     Library& m_library;
     NfcReader& m_nfc;
     CastClient& m_cast;
+    SyncClient& m_sync;
     WebServerCallbacks m_cb;
 
     std::atomic<bool> m_running{false};

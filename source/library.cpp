@@ -31,6 +31,14 @@ bool fileExists(const std::string& path) {
     return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 }
 
+uint64_t getFileSizeBytes(const std::string& path) {
+    struct stat st {};
+    if (stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+        return static_cast<uint64_t>(st.st_size);
+    }
+    return 0;
+}
+
 bool dirExists(const std::string& path) {
     struct stat st {};
     return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
@@ -139,6 +147,73 @@ std::string decodeId3Text(const unsigned char* data, size_t len) {
 
 } // namespace
 
+const char* controlActionName(ControlAction action) {
+    switch (action) {
+        case ControlAction::None:          return "Disabled";
+        case ControlAction::PlayPause:     return "Play / Pause";
+        case ControlAction::NextTrack:     return "Next Track";
+        case ControlAction::PrevTrack:     return "Previous Track";
+        case ControlAction::VolumeUp:      return "Volume Up";
+        case ControlAction::VolumeDown:    return "Volume Down";
+        case ControlAction::FastForward:   return "Fast Forward (+15s)";
+        case ControlAction::Rewind:        return "Rewind (-15s)";
+        case ControlAction::DimScreen:     return "Standby Clock / Dim";
+        case ControlAction::ToggleRepeat:  return "Cycle Repeat";
+        case ControlAction::ToggleShuffle: return "Toggle Shuffle";
+        case ControlAction::OpenPlaylists: return "Open Playlists";
+        case ControlAction::OpenCast:      return "Cast Speakers";
+        case ControlAction::OpenPairNfc:   return "Pair NFC Card";
+        case ControlAction::OpenServerQr:  return "Web Server QR";
+        default:                           return "Disabled";
+    }
+}
+
+const char* stickPlaybackModeName(StickPlaybackMode mode) {
+    switch (mode) {
+        case StickPlaybackMode::Disabled: return "Disabled (Kid-Safe)";
+        case StickPlaybackMode::Tracks:   return "Prev / Next Track";
+        case StickPlaybackMode::Volume:   return "Volume Up / Down";
+        default:                          return "Disabled (Kid-Safe)";
+    }
+}
+
+std::string formatAlarmTime12h(int hour24, int minute) {
+    int h = ((hour24 % 24) + 24) % 24;
+    int m = std::clamp(minute, 0, 59);
+    const char* ampm = (h >= 12) ? "PM" : "AM";
+    int h12 = h % 12;
+    if (h12 == 0) h12 = 12;
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "%d:%02d %s", h12, m, ampm);
+    return std::string(buf);
+}
+
+std::string formatAlarmSchedule(const AlarmConfig& cfg) {
+    if (!cfg.repeat) return "Once";
+    uint8_t mask = cfg.days_mask & 0x7F;
+    if (mask == 0x7F) return "Every Day";
+    if (mask == 0x3E) return "Weekdays";
+    if (mask == 0x41) return "Weekends";
+    if (mask == 0x00) return "No Days";
+    static const char* kDays[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    std::string out;
+    for (int d = 0; d < 7; ++d) {
+        if (mask & (1u << d)) {
+            if (!out.empty()) out += ", ";
+            out += kDays[d];
+        }
+    }
+    return out;
+}
+
+bool shouldAlarmTrigger(const AlarmConfig& cfg, int wday, int hour24, int minute) {
+    if (!cfg.enabled) return false;
+    if (wday < 0 || wday > 6) return false;
+    if (cfg.hour24 != hour24 || cfg.minute != minute) return false;
+    if (!cfg.repeat) return true;
+    return (cfg.days_mask & static_cast<uint8_t>(1u << wday)) != 0;
+}
+
 Library::Library(const std::string& baseDir)
     : m_baseDir(baseDir), m_configPath(baseDir + "/config.json") {}
 
@@ -197,6 +272,45 @@ bool Library::init() {
                 m_settings.repeat_mode = static_cast<RepeatMode>(std::clamp(rm, 0, 2));
                 m_settings.shuffle = s.value("shuffle", false);
                 m_settings.last_playlist_id = s.value("last_playlist_id", std::string(""));
+                m_settings.last_sync_ip = s.value("last_sync_ip", std::string(""));
+                if (s.contains("controls") && s["controls"].is_object()) {
+                    const auto& c = s["controls"];
+                    auto clampAct = [&](const char* key, ControlAction def) -> ControlAction {
+                        int v = c.value(key, static_cast<int>(def));
+                        int maxV = static_cast<int>(ControlAction::Count) - 1;
+                        return static_cast<ControlAction>(std::clamp(v, 0, maxV));
+                    };
+                    m_settings.controls.triggers   = clampAct("triggers",   ControlAction::PlayPause);
+                    m_settings.controls.stickClick = clampAct("stickClick", ControlAction::DimScreen);
+                    m_settings.controls.faceUp     = clampAct("faceUp",     ControlAction::VolumeUp);
+                    m_settings.controls.faceDown   = clampAct("faceDown",   ControlAction::VolumeDown);
+                    m_settings.controls.faceRight  = clampAct("faceRight",  ControlAction::NextTrack);
+                    m_settings.controls.faceLeft   = clampAct("faceLeft",   ControlAction::PrevTrack);
+                    m_settings.controls.railSL     = clampAct("railSL",     ControlAction::Rewind);
+                    m_settings.controls.railSR     = clampAct("railSR",     ControlAction::FastForward);
+                    int sm = c.value("stickTilt", static_cast<int>(StickPlaybackMode::Disabled));
+                    m_settings.controls.stickTilt = static_cast<StickPlaybackMode>(
+                        std::clamp(sm, 0, static_cast<int>(StickPlaybackMode::Count) - 1));
+                }
+                if (s.contains("weather") && s["weather"].is_object()) {
+                    const auto& w = s["weather"];
+                    m_settings.weather.zip_code = trimString(w.value("zip_code", std::string("")));
+                    m_settings.weather.location_name = trimString(w.value("location_name", std::string("")));
+                    m_settings.weather.latitude = w.value("latitude", 0.0);
+                    m_settings.weather.longitude = w.value("longitude", 0.0);
+                    m_settings.weather.has_coords = w.value("has_coords", false);
+                    m_settings.weather.use_celsius = w.value("use_celsius", false);
+                }
+                if (s.contains("alarm") && s["alarm"].is_object()) {
+                    const auto& a = s["alarm"];
+                    m_settings.alarm.enabled = a.value("enabled", false);
+                    m_settings.alarm.hour24 = std::clamp(a.value("hour24", 7), 0, 23);
+                    m_settings.alarm.minute = std::clamp(a.value("minute", 0), 0, 59);
+                    m_settings.alarm.repeat = a.value("repeat", true);
+                    m_settings.alarm.days_mask = static_cast<uint8_t>(a.value("days_mask", 0x3E) & 0x7F);
+                    m_settings.alarm.playlist_id = a.value("playlist_id", std::string(""));
+                    m_settings.alarm.volume = std::clamp(a.value("volume", 0.75f), 0.10f, 1.0f);
+                }
             }
 
             if (root.contains("playlists") && root["playlists"].is_array()) {
@@ -378,6 +492,7 @@ void Library::scanPlaylistTracksLocked(Playlist& pl) {
         auto it = std::find(diskFiles.begin(), diskFiles.end(), existing.filename);
         if (it != diskFiles.end()) {
             existing.path = pdir + "/" + existing.filename;
+            existing.file_size = getFileSizeBytes(existing.path);
             updated.push_back(existing);
         }
     }
@@ -390,6 +505,7 @@ void Library::scanPlaylistTracksLocked(Playlist& pl) {
             TrackInfo t;
             t.filename = fname;
             t.path = pdir + "/" + fname;
+            t.file_size = getFileSizeBytes(t.path);
             readMp3Tags(t.path, t.title, t.artist);
             if (t.title.empty()) {
                 t.title = cleanFilenameToTitle(fname);
@@ -429,7 +545,36 @@ bool Library::saveLocked() {
         {"volume", m_settings.volume},
         {"repeat_mode", static_cast<int>(m_settings.repeat_mode)},
         {"shuffle", m_settings.shuffle},
-        {"last_playlist_id", m_settings.last_playlist_id}
+        {"last_playlist_id", m_settings.last_playlist_id},
+        {"last_sync_ip", m_settings.last_sync_ip},
+        {"controls", {
+            {"triggers",   static_cast<int>(m_settings.controls.triggers)},
+            {"stickClick", static_cast<int>(m_settings.controls.stickClick)},
+            {"faceUp",     static_cast<int>(m_settings.controls.faceUp)},
+            {"faceDown",   static_cast<int>(m_settings.controls.faceDown)},
+            {"faceRight",  static_cast<int>(m_settings.controls.faceRight)},
+            {"faceLeft",   static_cast<int>(m_settings.controls.faceLeft)},
+            {"railSL",     static_cast<int>(m_settings.controls.railSL)},
+            {"railSR",     static_cast<int>(m_settings.controls.railSR)},
+            {"stickTilt",  static_cast<int>(m_settings.controls.stickTilt)}
+        }},
+        {"weather", {
+            {"zip_code",      m_settings.weather.zip_code},
+            {"location_name", m_settings.weather.location_name},
+            {"latitude",      m_settings.weather.latitude},
+            {"longitude",     m_settings.weather.longitude},
+            {"has_coords",    m_settings.weather.has_coords},
+            {"use_celsius",   m_settings.weather.use_celsius}
+        }},
+        {"alarm", {
+            {"enabled",     m_settings.alarm.enabled},
+            {"hour24",      m_settings.alarm.hour24},
+            {"minute",      m_settings.alarm.minute},
+            {"repeat",      m_settings.alarm.repeat},
+            {"days_mask",   static_cast<int>(m_settings.alarm.days_mask & 0x7F)},
+            {"playlist_id", m_settings.alarm.playlist_id},
+            {"volume",      m_settings.alarm.volume}
+        }}
     };
 
     json plArr = json::array();
@@ -533,6 +678,33 @@ std::string Library::createPlaylist(const std::string& name, const std::string& 
     return pl.id;
 }
 
+bool Library::upsertPlaylistWithId(const std::string& id, const std::string& name, const std::string& color, const std::string& icon) {
+    if (id.empty() || id == "." || id == ".." || id.find('/') != std::string::npos || id.find('\\') != std::string::npos) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (auto& pl : m_playlists) {
+        if (pl.id == id) {
+            if (!name.empty()) pl.name = trimString(name);
+            if (!color.empty()) pl.color = color;
+            if (!icon.empty()) pl.icon = icon;
+            ensureDirectory(getPlaylistDir(pl.id));
+            saveLocked();
+            return true;
+        }
+    }
+    Playlist pl;
+    pl.id = id;
+    pl.name = trimString(name);
+    if (pl.name.empty()) pl.name = cleanFilenameToTitle(id);
+    pl.color = color.empty() ? kPalette[m_playlists.size() % 8] : color;
+    pl.icon = icon.empty() ? "music" : icon;
+    ensureDirectory(getPlaylistDir(pl.id));
+    m_playlists.push_back(std::move(pl));
+    saveLocked();
+    return true;
+}
+
 bool Library::updatePlaylist(const std::string& id, const std::string& name, const std::string& color, const std::string& icon) {
     std::lock_guard<std::mutex> lock(m_mutex);
     for (auto& pl : m_playlists) {
@@ -622,6 +794,7 @@ bool Library::addTrackFile(const std::string& playlistId, const std::string& fil
             TrackInfo info;
             info.filename = filename;
             info.path = full;
+            info.file_size = getFileSizeBytes(full);
             readMp3Tags(full, info.title, info.artist);
             if (info.title.empty()) info.title = cleanFilenameToTitle(filename);
 
@@ -799,6 +972,36 @@ void Library::setShuffle(bool shuffle) {
 void Library::setLastPlaylistId(const std::string& playlistId) {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_settings.last_playlist_id = playlistId;
+    saveLocked();
+}
+
+void Library::setLastSyncIp(const std::string& ip) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_settings.last_sync_ip = trimString(ip);
+    saveLocked();
+}
+
+void Library::setControlConfig(const ControlConfig& cfg) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_settings.controls = cfg;
+    saveLocked();
+}
+
+void Library::setWeatherConfig(const WeatherConfig& cfg) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_settings.weather = cfg;
+    m_settings.weather.zip_code = trimString(m_settings.weather.zip_code);
+    m_settings.weather.location_name = trimString(m_settings.weather.location_name);
+    saveLocked();
+}
+
+void Library::setAlarmConfig(const AlarmConfig& cfg) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_settings.alarm = cfg;
+    m_settings.alarm.hour24 = std::clamp(m_settings.alarm.hour24, 0, 23);
+    m_settings.alarm.minute = std::clamp(m_settings.alarm.minute, 0, 59);
+    m_settings.alarm.days_mask &= 0x7F;
+    m_settings.alarm.volume = std::clamp(m_settings.alarm.volume, 0.10f, 1.0f);
     saveLocked();
 }
 

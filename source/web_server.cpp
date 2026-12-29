@@ -69,8 +69,9 @@ bool isSafePathSegment(const std::string& seg) {
 
 } // namespace
 
-WebServer::WebServer(Library& library, NfcReader& nfcReader, CastClient& castClient, WebServerCallbacks callbacks)
-    : m_library(library), m_nfc(nfcReader), m_cast(castClient), m_cb(std::move(callbacks)) {}
+WebServer::WebServer(Library& library, NfcReader& nfcReader, CastClient& castClient,
+                     SyncClient& syncClient, WebServerCallbacks callbacks)
+    : m_library(library), m_nfc(nfcReader), m_cast(castClient), m_sync(syncClient), m_cb(std::move(callbacks)) {}
 
 WebServer::~WebServer() {
     stop();
@@ -598,6 +599,7 @@ void WebServer::handleClient(int clientFd) {
             {"cast_device_ip", snap.cast_device_ip},
             {"cast_status", snap.cast_status},
             {"screen_dimmed", snap.screen_dimmed},
+            {"screen_mode", snap.screen_mode},
             {"playlist_count", m_library.getPlaylists().size()},
             {"card_count", m_library.getCards().size()},
             {"nfc", {
@@ -627,7 +629,8 @@ void WebServer::handleClient(int clientFd) {
                     {"filename", t.filename},
                     {"title", t.title},
                     {"artist", t.artist},
-                    {"duration_sec", t.duration_sec}
+                    {"duration_sec", t.duration_sec},
+                    {"file_size", t.file_size}
                 });
             }
             arr.push_back({
@@ -1007,6 +1010,181 @@ void WebServer::handleClient(int clientFd) {
         bool ok = m_library.deleteSavedCastDevice(ip);
         if (ok && m_cb.onLibraryChanged) m_cb.onLibraryChanged();
         sendJson(clientFd, ok ? 200 : 404, json({{"ok", ok}}).dump());
+        return;
+    }
+
+    // Route 9: Switch-to-Switch Wi-Fi Sync
+    if (path == "/api/sync/status" && method == "GET") {
+        SyncProgress p = m_sync.getProgress();
+        auto peers = m_sync.getPeers();
+        json peerArr = json::array();
+        for (const auto& pr : peers) {
+            peerArr.push_back({
+                {"ip", pr.ip},
+                {"port", pr.port},
+                {"playlist_count", pr.playlist_count},
+                {"card_count", pr.card_count},
+                {"saved", pr.saved}
+            });
+        }
+        json res = {
+            {"ok", true},
+            {"self_ip", getIpAddress()},
+            {"last_sync_ip", m_library.getSettings().last_sync_ip},
+            {"syncing", p.syncing},
+            {"scanning", p.scanning},
+            {"succeeded", p.succeeded},
+            {"failed", p.failed},
+            {"mode", p.mode == SyncMode::Mirror ? "mirror" : "merge"},
+            {"peer_ip", p.peer_ip},
+            {"peer_port", p.peer_port},
+            {"completed_items", p.completed_items},
+            {"total_items", p.total_items},
+            {"playlists_synced", p.playlists_synced},
+            {"tracks_downloaded", p.tracks_downloaded},
+            {"tracks_skipped", p.tracks_skipped},
+            {"covers_downloaded", p.covers_downloaded},
+            {"cards_synced", p.cards_synced},
+            {"current_item", p.current_item},
+            {"status_message", p.status_message},
+            {"error_message", p.error_message},
+            {"peers", peerArr}
+        };
+        sendJson(clientFd, 200, res.dump());
+        return;
+    }
+
+    if (path == "/api/sync/scan" && method == "POST") {
+        if (m_cb.scanSyncPeers) m_cb.scanSyncPeers();
+        sendJson(clientFd, 200, R"({"ok":true})");
+        return;
+    }
+
+    if (path == "/api/sync/start" && method == "POST") {
+        try {
+            auto body = json::parse(readSmallBody());
+            std::string ip = body.value("ip", std::string(""));
+            uint16_t port = static_cast<uint16_t>(std::clamp(body.value("port", 8080), 1, 65535));
+            std::string modeStr = toLowerCopy(body.value("mode", std::string("merge")));
+            SyncMode mode = (modeStr == "mirror") ? SyncMode::Mirror : SyncMode::Merge;
+            if (ip.empty()) {
+                sendJson(clientFd, 400, R"({"ok":false,"error":"Missing source Switch IP"})");
+                return;
+            }
+            if (m_cb.startSyncFromPeer) m_cb.startSyncFromPeer(ip, port, mode);
+            sendJson(clientFd, 200, R"({"ok":true})");
+        } catch (...) {
+            sendJson(clientFd, 400, R"({"ok":false,"error":"Invalid JSON"})");
+        }
+        return;
+    }
+
+    if (path == "/api/sync/cancel" && method == "POST") {
+        if (m_cb.cancelSync) m_cb.cancelSync();
+        sendJson(clientFd, 200, R"({"ok":true})");
+        return;
+    }
+
+    // Route 10: Wake-Up Alarm Clock
+    if (path == "/api/alarm" && method == "GET") {
+        AlarmConfig a = m_library.getSettings().alarm;
+        json res = {
+            {"ok", true},
+            {"enabled", a.enabled},
+            {"hour24", a.hour24},
+            {"minute", a.minute},
+            {"repeat", a.repeat},
+            {"days_mask", static_cast<int>(a.days_mask & 0x7F)},
+            {"playlist_id", a.playlist_id},
+            {"volume", a.volume},
+            {"time_12h", formatAlarmTime12h(a.hour24, a.minute)},
+            {"schedule_text", formatAlarmSchedule(a)}
+        };
+        sendJson(clientFd, 200, res.dump());
+        return;
+    }
+
+    if (path == "/api/alarm" && method == "POST") {
+        try {
+            auto body = json::parse(readSmallBody());
+            AlarmConfig a = m_library.getSettings().alarm;
+            if (body.contains("enabled"))     a.enabled = body["enabled"].get<bool>();
+            if (body.contains("hour24"))      a.hour24 = std::clamp(body["hour24"].get<int>(), 0, 23);
+            if (body.contains("minute"))      a.minute = std::clamp(body["minute"].get<int>(), 0, 59);
+            if (body.contains("repeat"))      a.repeat = body["repeat"].get<bool>();
+            if (body.contains("days_mask"))   a.days_mask = static_cast<uint8_t>(body["days_mask"].get<int>() & 0x7F);
+            if (body.contains("playlist_id")) a.playlist_id = body["playlist_id"].get<std::string>();
+            if (body.contains("volume"))      a.volume = std::clamp(body["volume"].get<float>(), 0.10f, 1.0f);
+            m_library.setAlarmConfig(a);
+            if (m_cb.setAlarmConfig) m_cb.setAlarmConfig(a);
+            json res = {
+                {"ok", true},
+                {"enabled", a.enabled},
+                {"time_12h", formatAlarmTime12h(a.hour24, a.minute)},
+                {"schedule_text", formatAlarmSchedule(a)}
+            };
+            sendJson(clientFd, 200, res.dump());
+        } catch (...) {
+            sendJson(clientFd, 400, R"({"ok":false,"error":"Invalid alarm JSON"})");
+        }
+        return;
+    }
+
+    if (path == "/api/alarm/test" && method == "POST") {
+        if (m_cb.testAlarm) m_cb.testAlarm();
+        sendJson(clientFd, 200, R"({"ok":true})");
+        return;
+    }
+
+    // Route 11: Weather (Open-Meteo)
+    if (path == "/api/weather" && method == "GET") {
+        WeatherConfig wc = m_library.getSettings().weather;
+        WeatherStatus ws = m_cb.getWeatherStatus ? m_cb.getWeatherStatus() : WeatherStatus{};
+        json res = {
+            {"ok", true},
+            {"zip_code", wc.zip_code},
+            {"location_name", ws.location_name.empty() ? wc.location_name : ws.location_name},
+            {"use_celsius", wc.use_celsius},
+            {"valid", ws.valid},
+            {"fetching", ws.fetching},
+            {"temp", ws.temp},
+            {"temp_high", ws.temp_high},
+            {"temp_low", ws.temp_low},
+            {"weather_code", ws.weather_code},
+            {"condition_text", ws.condition_text},
+            {"status_message", ws.status_message}
+        };
+        sendJson(clientFd, 200, res.dump());
+        return;
+    }
+
+    if (path == "/api/weather" && method == "POST") {
+        try {
+            auto body = json::parse(readSmallBody());
+            WeatherConfig wc = m_library.getSettings().weather;
+            if (body.contains("zip_code")) {
+                std::string nextZip = trimCopy(body["zip_code"].get<std::string>());
+                if (nextZip != wc.zip_code) {
+                    wc.zip_code = nextZip;
+                    wc.has_coords = false;
+                    wc.location_name.clear();
+                }
+            }
+            if (body.contains("use_celsius")) {
+                wc.use_celsius = body["use_celsius"].get<bool>();
+            }
+            m_library.setWeatherConfig(wc);
+            if (m_cb.setWeatherConfig) m_cb.setWeatherConfig(wc);
+            sendJson(clientFd, 200, R"({"ok":true})");
+        } catch (...) {
+            sendJson(clientFd, 400, R"({"ok":false,"error":"Invalid weather JSON"})");
+        }
+        return;
+    }
+
+    if (path == "/api/weather/refresh" && method == "POST") {
+        if (m_cb.refreshWeather) m_cb.refreshWeather();
+        sendJson(clientFd, 200, R"({"ok":true})");
         return;
     }
 
